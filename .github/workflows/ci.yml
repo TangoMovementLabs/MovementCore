@@ -1,0 +1,171 @@
+name: Scaffold Validation
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+  pull_request:
+    branches:
+      - main
+      - develop
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  scaffold-validation:
+    name: scaffold-validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check required scaffold files and directories
+        run: |
+          set -euo pipefail
+          required_files=(
+            "README.md"
+            "CHANGELOG.md"
+            ".gitignore"
+            ".editorconfig"
+            ".github/pull_request_template.md"
+            ".github/workflows/ci.yml"
+            "docs/README.md"
+            "docs/CI_CD_PLAN.md"
+            "tests/README.md"
+            "SECURITY.md"
+          )
+          for file in "${required_files[@]}"; do
+            if [[ ! -f "$file" ]]; then
+              echo "Missing required scaffold file: $file" >&2
+              exit 1
+            fi
+          done
+          if [[ ! -s "README.md" ]]; then
+            echo "README.md must not be empty." >&2
+            exit 1
+          fi
+          if ! grep -Fq "Unreleased" "CHANGELOG.md"; then
+            echo "CHANGELOG.md must include an Unreleased section." >&2
+            exit 1
+          fi
+
+          required_dirs=(
+            "src/movement_core/contracts"
+            "src/movement_core/pose"
+            "src/movement_core/geometry"
+            "src/movement_core/calibration"
+            "src/movement_core/tracking"
+            "src/movement_core/temporal"
+            "src/movement_core/metrics"
+            "src/movement_core/events"
+            "src/movement_core/episodes"
+            "src/movement_core/pipelines"
+            "src/movement_core/visualisation"
+            "src/movement_core/quality"
+            "src/movement_core/plugins"
+            "examples"
+            "benchmarks"
+            "schemas"
+            "tests/unit"
+            "tests/integration"
+            "tests/regression"
+          )
+          for dir in "${required_dirs[@]}"; do
+            if [[ ! -d "$dir" ]]; then
+              echo "Missing required directory: $dir" >&2
+              exit 1
+            fi
+            if [[ ! -f "$dir/.gitkeep" && ! -f "$dir/README.md" ]]; then
+              echo "Expected placeholder (.gitkeep or README.md) in $dir" >&2
+              exit 1
+            fi
+          done
+          echo "Verified ${#required_files[@]} required files and ${#required_dirs[@]} directories."
+
+      - name: Git whitespace check
+        run: |
+          set -euo pipefail
+          empty_tree="$(git hash-object -t tree /dev/null)"
+          git diff --check "$empty_tree" HEAD
+
+      - name: Check prohibited tracked paths
+        run: |
+          set -euo pipefail
+          # Filename and path hygiene check only — not comprehensive secret scanning.
+          while IFS= read -r -d "" tracked; do
+            base="$(basename "$tracked")"
+            case "$base" in
+              .env|.env.*)
+                if [[ "$base" != ".env.example" ]]; then
+                  echo "Prohibited environment file tracked: $tracked" >&2
+                  exit 1
+                fi
+                ;;
+              *.pem|*.key|*.p12|*.pfx|*.p8|id_rsa|id_rsa.*|id_ed25519|id_ed25519.*|credentials.json)
+                echo "Prohibited secret or key path tracked: $tracked" >&2
+                exit 1
+                ;;
+            esac
+          done < <(git ls-files -z)
+          echo "No prohibited tracked filenames found."
+
+      - name: Validate workflow YAML with actionlint
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/actionlint
+          curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz" -o /tmp/actionlint.tar.gz
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  /tmp/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/actionlint.tar.gz -C /tmp/actionlint
+          /tmp/actionlint/actionlint -verbose
+
+      - name: Validate relative Markdown links
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          repo_root = pathlib.Path(".").resolve()
+          tracked = subprocess.check_output(["git", "ls-files", "*.md"], text=True).splitlines()
+          link_re = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
+          fence_re = re.compile(r"^\s*```")
+          errors = []
+
+          for rel_md in tracked:
+              md_path = (repo_root / rel_md).resolve()
+              in_fence = False
+              for lineno, line in enumerate(md_path.read_text(encoding="utf-8").splitlines(), 1):
+                  if fence_re.match(line):
+                      in_fence = not in_fence
+                      continue
+                  if in_fence:
+                      continue
+                  for raw_target in link_re.findall(line):
+                      target = raw_target.strip().strip("<>").split()[0]
+                      if not target or target.startswith(("#", "http://", "https://", "mailto:", "tel:")):
+                          continue
+                      target_path = target.split("#", 1)[0].split("?", 1)[0]
+                      if not target_path:
+                          continue
+                      resolved = (md_path.parent / target_path).resolve()
+                      if repo_root not in resolved.parents and resolved != repo_root:
+                          errors.append(f"{rel_md}:{lineno} escapes repository root: {target}")
+                      elif not resolved.exists():
+                          errors.append(f"{rel_md}:{lineno} broken relative link: {target}")
+
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              sys.exit(1)
+          print(f"Validated relative Markdown links across {len(tracked)} file(s).")
+          PY

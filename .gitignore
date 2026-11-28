@@ -1,0 +1,31 @@
+# Operating system & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# Environment variables and local secrets (never commit)
+.env
+.env.*
+!.env.example
+
+# Private keys, certificates and local credentials
+*.pem
+*.key
+*.p12
+*.pfx
+*.p8
+credentials.json
+
+# Future local caches & build artifacts
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+node_modules/
+dist/
+build/
+*.egg-info/
