@@ -1,0 +1,59 @@
+[build-system]
+requires = ["hatchling>=1.25,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "movement-core"
+version = "0.1.0"
+description = "Open-source, UI-independent movement analysis SDK: data contracts, quality gates, and geometry primitives."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+dependencies = [
+    "numpy>=2.0,<3",
+]
+
+[project.urls]
+Homepage = "https://github.com/TangoMovementLabs/MovementCore"
+Repository = "https://github.com/TangoMovementLabs/MovementCore"
+Issues = "https://github.com/TangoMovementLabs/MovementCore/issues"
+Changelog = "https://github.com/TangoMovementLabs/MovementCore/blob/main/CHANGELOG.md"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.11",
+    "mypy>=1.15",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/movement_core"]
+exclude = ["**/.gitkeep"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src",
+    "/tests",
+    "/docs",
+    "/LICENSE",
+    "/NOTICE",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/pyproject.toml",
+]
+exclude = ["**/.gitkeep"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.mypy]
+python_version = "3.11"
+check_untyped_defs = true
+disallow_untyped_defs = true
+warn_return_any = true
+warn_unused_ignores = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

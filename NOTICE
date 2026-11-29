@@ -1,0 +1,8 @@
+MovementCore
+Copyright 2026 Tango Movement Labs and MovementCore contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Initial pose contracts, landmark quality gates, and 2D geometry primitives were
+extracted from TangoPostureOpenCommunity (Apache License, Version 2.0,
+Copyright 2026 Tango Posture Coach contributors).
