@@ -1,0 +1,283 @@
+name: MovementCore Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      publish_target:
+        description: "Pre-release validation target (production PyPI + GitHub Release are tag-only)"
+        required: true
+        type: choice
+        default: "verify-only"
+        options:
+          - verify-only
+          - testpypi
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-verify:
+    name: build-and-verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c7f87aa956e4c323abf06d5dec078e358f6b4d04 # v6.0.0
+
+      - name: Sync development dependencies
+        run: uv sync --group dev
+
+      - name: Verify package version consistency and release tag
+        env:
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          uv run python - <<'PY'
+          import os
+          import pathlib
+          import tomllib
+          import movement_core
+
+          pyproject = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          project_version = pyproject["project"]["version"]
+          package_version = movement_core.__version__
+
+          assert project_version == package_version, (
+              f"Version mismatch: pyproject.toml={project_version!r} vs "
+              f"movement_core.__version__={package_version!r}"
+          )
+
+          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          if ref_type == "tag":
+              expected_tag = f"v{project_version}"
+              assert ref_name == expected_tag, (
+                  f"Tag mismatch: tag={ref_name!r}, expected={expected_tag!r}"
+              )
+
+          print(f"Verified version {project_version} (ref_type={ref_type!r}, ref_name={ref_name!r}).")
+          PY
+
+      - name: Run ruff lint
+        run: uv run ruff check src tests
+
+      - name: Run mypy type checks
+        run: uv run mypy src
+
+      - name: Run pytest unit suite
+        run: uv run pytest -q
+
+      - name: Build wheel and sdist
+        run: uv build
+
+      - name: Verify wheel metadata, contents, and isolated wheel + sdist installs
+        env:
+          RUNNER_TEMP_DIR: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          python - dist "$RUNNER_TEMP_DIR" <<'PY'
+          import pathlib
+          import subprocess
+          import sys
+          import zipfile
+
+          dist_dir = pathlib.Path(sys.argv[1]).resolve()
+          wheels = sorted(dist_dir.glob("movement_core-*.whl"))
+          sdists = sorted(dist_dir.glob("movement_core-*.tar.gz"))
+          assert len(wheels) == 1, f"Expected 1 wheel in {dist_dir}, found {wheels}"
+          assert len(sdists) == 1, f"Expected 1 sdist in {dist_dir}, found {sdists}"
+          wheel = wheels[0].resolve()
+          sdist = sdists[0].resolve()
+          temp_dir = pathlib.Path(sys.argv[2]).resolve()
+
+          with zipfile.ZipFile(wheel) as zf:
+              names = zf.namelist()
+              metadata_candidates = [n for n in names if n.endswith(".dist-info/METADATA")]
+              assert len(metadata_candidates) == 1, f"Unexpected METADATA entries: {metadata_candidates}"
+              metadata = zf.read(metadata_candidates[0]).decode("utf-8")
+
+          assert "movement_core/py.typed" in names, "Missing py.typed in wheel"
+          assert any(n.endswith("/licenses/LICENSE") for n in names), "Missing LICENSE in wheel"
+          assert any(n.endswith("/licenses/NOTICE") for n in names), "Missing NOTICE in wheel"
+          assert not any(n.endswith(".gitkeep") for n in names), "Unexpected .gitkeep in wheel"
+          assert "License-Expression: Apache-2.0" in metadata, "Missing PEP 639 License-Expression"
+          assert "Classifier: License ::" not in metadata, "Unexpected License :: classifier"
+
+          smoke_code = (
+              "import pathlib, sys, movement_core, numpy as np; "
+              "pkg = pathlib.Path(movement_core.__file__).resolve(); "
+              "assert pathlib.Path(sys.argv[1]).resolve() in pkg.parents, pkg; "
+              "assert movement_core.CONTRACT_VERSION == '1.0'; "
+              "res = movement_core.calculate(np.array([0.0, 60.0]), np.array([0.0, 0.0]), np.array([0.0, -200.0]), 'right'); "
+              "assert res['head_forward'] == 0.0; "
+              "assert {'PySide6', 'cv2', 'mediapipe', 'tango_posture'}.isdisjoint(sys.modules); "
+              "print('ISOLATED_INSTALL_OK', movement_core.__version__, pkg)"
+          )
+
+          for label, dist_file in (("wheel", wheel), ("sdist", sdist)):
+              venv_dir = temp_dir / f"mc-release-{label}-venv"
+              subprocess.run(["uv", "venv", "--clear", str(venv_dir)], check=True)
+              py_bin = venv_dir / "bin/python"
+              subprocess.run(["uv", "pip", "install", "--python", str(py_bin), str(dist_file)], check=True)
+              subprocess.run(
+                  [str(py_bin), "-c", smoke_code, str(venv_dir)],
+                  cwd=str(temp_dir),
+                  check=True,
+              )
+          PY
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dists
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-testpypi:
+    name: publish-testpypi
+    needs: build-and-verify
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_target == 'testpypi'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/movement-core
+    permissions:
+      id-token: write
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dists
+          path: dist
+
+      - name: Publish package distributions to TestPyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist
+
+  publish-pypi:
+    name: publish-pypi
+    needs: build-and-verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/p/movement-core
+    permissions:
+      id-token: write
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dists
+          path: dist
+
+      - name: Publish package distributions to PyPI via Trusted Publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist
+
+  github-release:
+    name: github-release
+    needs:
+      - build-and-verify
+      - publish-pypi
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-dists
+          path: dist
+
+      - name: Generate SHA-256 checksums and extract release notes
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum ./*.whl ./*.tar.gz) > SHA256SUMS.txt
+
+          python - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          tag = os.environ["TAG_NAME"]
+          version = tag.removeprefix("v")
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = re.compile(
+              rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          match = pattern.search(changelog)
+          if match and match.group(1).strip():
+              body = match.group(1).strip()
+          else:
+              body = (
+                  f"Release `{tag}` of `movement-core` (`{version}`).\n\n"
+                  "See [CHANGELOG.md](CHANGELOG.md) and PyPI (`movement-core`) for details."
+              )
+
+          notes = (
+              f"## MovementCore {tag}\n\n"
+              f"{body}\n\n"
+              "### Installation\n\n"
+              "```sh\n"
+              f"pip install movement-core=={version}\n"
+              "```\n\n"
+              "### Verification\n\n"
+              "Download the wheel/sdist and `SHA256SUMS.txt` from this release and run:\n\n"
+              "```sh\n"
+              "sha256sum -c SHA256SUMS.txt\n"
+              "```\n"
+          )
+          pathlib.Path("release_notes.md").write_text(notes, encoding="utf-8")
+          PY
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG_NAME" dist/*.whl dist/*.tar.gz SHA256SUMS.txt \
+            --verify-tag \
+            --title "MovementCore ${TAG_NAME}" \
+            --notes-file release_notes.md

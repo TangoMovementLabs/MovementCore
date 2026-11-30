@@ -1,80 +1,79 @@
 # MovementCore
 
-> **Status:** Scaffold only — active foundation
+> **Status:** `0.1.0` initial vertical slice (`contracts`, `quality`, `geometry`) — remaining subpackages are scaffolded placeholders.
 
-Open-source movement analysis SDK for pose estimation, geometry, calibration, temporal analysis and standardised movement data contracts.
-
-## Intended Purpose
-
-Open-source, UI-independent movement analysis SDK providing standardised movement data contracts, pose abstractions, geometry, calibration, temporal analysis, metrics, events, episodes, pipelines, visualisation primitives, quality gates, and plugin interfaces.
+Open-source, UI-independent movement analysis SDK providing standardised movement data contracts, landmark quality gates, and pure 2D geometry primitives.
 
 ## Architectural Boundaries
 
-- Library package boundary only — not a separate deployed network service.
+- Library package boundary only (`movement-core`) — not a deployed network service.
 - Contains no UI code, no product-specific business logic, and no commercial backend responsibilities.
-- Must build and pass tests independently without private packages, private documentation, or private credentials.
-- Domain-specific technique interpretation belongs in domain libraries/plugins outside Core.
+- Pure-math modules require only Python `>=3.11` and `numpy>=2.0,<3` (zero OpenCV, MediaPipe, PySide6, or Pydantic dependencies in Slice 1).
+- Builds and passes tests independently without private packages, private documentation, or private credentials.
+- Domain-specific technique interpretation belongs in domain libraries/applications outside Core.
 
-## Expected Future Dependencies
+See [docs/architecture.md](docs/architecture.md) and [docs/contracts.md](docs/contracts.md) for boundary and contract details.
 
-- Stack and packaging remain uninitialised in this scaffold.
-- No dependencies are declared yet; runtime/library dependencies will be selected and approved in a follow-on implementation phase.
+## Public API (`0.1.0`)
+
+- **Contracts (`movement_core.contracts`):** `CONTRACT_VERSION`, `PoseOrigin`, `VALID_POSE_ORIGINS`, `normalize_pose_origin`, `Landmark`, `infer_pose_origin`, `tag_pose_origin`, `FrameObservation`, `QualityResult`
+- **Quality (`movement_core.quality`):** `reliable`
+- **Geometry (`movement_core.geometry`):** `pixel`, `wrapped`, `calculate`, `torso_axis_alignment`
 
 ## Directory Layout
 
 ```text
 src/movement_core/
-  contracts/
-  pose/
-  geometry/
-  calibration/
-  tracking/
-  temporal/
-  metrics/
-  events/
-  episodes/
-  pipelines/
-  visualisation/
-  quality/
-  plugins/
+  __init__.py                # Public SDK exports and __version__
+  py.typed                   # PEP 561 type marker
+  contracts/                 # Active in 0.1.0
+  quality/                   # Active in 0.1.0
+  geometry/                  # Active in 0.1.0
+  pose/                      # Scaffold placeholder
+  calibration/               # Scaffold placeholder
+  tracking/                  # Scaffold placeholder
+  temporal/                  # Scaffold placeholder
+  metrics/                   # Scaffold placeholder
+  events/                    # Scaffold placeholder
+  episodes/                  # Scaffold placeholder
+  pipelines/                 # Scaffold placeholder
+  visualisation/             # Scaffold placeholder
+  plugins/                   # Scaffold placeholder
 examples/
 benchmarks/
 schemas/
 docs/
 tests/
-  unit/
-  integration/
-  regression/
+  unit/                      # Active Slice 1 unit, contract & golden tests
+  integration/               # Scaffold placeholder
+  regression/                # Scaffold placeholder
 ```
+
+## Development & Verification
+
+Requires Python `>=3.11` and [uv](https://github.com/astral-sh/uv):
+
+```sh
+uv sync --group dev
+uv run ruff check src tests
+uv run mypy src
+uv run pytest -q
+uv build
+```
+
+See [AGENTS.md](AGENTS.md), [docs/README.md](docs/README.md), [docs/CI_CD_PLAN.md](docs/CI_CD_PLAN.md), and [tests/README.md](tests/README.md) for details.
 
 ## Branching & Contribution Process
 
 - **`main`**: stable baseline branch
-- **`develop`**: integration branch (initialised at the same commit as `main`)
-- **`feature/*`**: working branches merged via Pull Request into `develop` (and reviewed changes promoted to `main`)
+- **`develop`**: integration branch
+- **`feat/*`**: working branches merged via Pull Request into `develop`
 - Independent QA review by Codex is required before founder merge approval.
-- Do not create empty releases, version tags, placeholder source code, or deployment workflows in this scaffold stage.
-
-## Current Validation & CI
-
-Active GitHub Actions check: `scaffold-validation` in [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
-
-```sh
-# Whitespace check across the full tree
-git diff --check "$(git hash-object -t tree /dev/null)" HEAD
-
-# Workflow lint (with actionlint installed)
-actionlint -verbose
-```
-
-See [docs/README.md](docs/README.md), [docs/CI_CD_PLAN.md](docs/CI_CD_PLAN.md), and [tests/README.md](tests/README.md) for details.
 
 ## Security
 
 See [SECURITY.md](SECURITY.md) for private security reporting instructions.
 
-## Licence Status
+## Licence
 
-- **Proposed licence:** Apache-2.0 (pending explicit founder approval).
-- No `LICENSE` file has been committed yet, and this scaffold does **not** claim to be licensed under Apache-2.0.
-- Public repository visibility does not itself grant an open-source licence until a licence is formally approved and added.
+Licensed under the **Apache License, Version 2.0** — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
