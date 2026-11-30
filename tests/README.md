@@ -1,9 +1,18 @@
 # MovementCore Tests
 
-> **Status:** No application source code or runtime tests exist in this scaffold.
+> **Status:** Active Slice 1 unit, contract, and deterministic golden-parity tests under `tests/unit/`. Integration and regression suites remain scaffold placeholders for upcoming slices.
 
-## Current Policy
+## Suites
 
-- Placeholder pass-through tests and mocked product logic are intentionally excluded.
-- Real CI validation is performed by [`scaffold-validation`](../.github/workflows/ci.yml) on scaffold files, directory structure, Git whitespace hygiene, prohibited paths, workflow syntax, and Markdown links.
-- Real unit, integration, and regression tests will be added alongside approved implementation modules in a later phase.
+- `tests/unit/test_contracts.py` — public exports, zero UI/app/provider import checks, `PoseOrigin`, `Landmark`, `FrameObservation`, `QualityResult` contracts.
+- `tests/unit/test_quality.py` — `reliable()` truth table and non-finite edge cases.
+- `tests/unit/test_geometry.py` — `pixel()`, `wrapped()`, `calculate()`, and `torso_axis_alignment()` deterministic golden parity (`1e-12`), invariances, and error/missing handling.
+- `tests/unit/fixtures/slice1_golden.json` — synthetic golden test vectors and justified per-function tolerances.
+
+## Running
+
+```sh
+uv run pytest -q
+```
+
+Real CI validation runs both `scaffold-validation` and the cross-platform `python-checks` matrix in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml).
