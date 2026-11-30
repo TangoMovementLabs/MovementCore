@@ -34,12 +34,12 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4062332d914b5 # v5.6.0
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
       - name: Set up uv
-        uses: astral-sh/setup-uv@e9f07671f7c8ef4f3db72e1102dc61a0e3d19a53 # v6.0.0
+        uses: astral-sh/setup-uv@c7f87aa956e4c323abf06d5dec078e358f6b4d04 # v6.0.0
 
       - name: Sync development dependencies
         run: uv sync --group dev
@@ -92,20 +92,20 @@ jobs:
           RUNNER_TEMP_DIR: ${{ runner.temp }}
         run: |
           set -euo pipefail
-          wheel_path="$(ls -1 dist/movement_core-*.whl | head -n 1)"
-          sdist_path="$(ls -1 dist/movement_core-*.tar.gz | head -n 1)"
-          wheel_abs="$(cd "$(dirname "$wheel_path")" && pwd)/$(basename "$wheel_path")"
-          sdist_abs="$(cd "$(dirname "$sdist_path")" && pwd)/$(basename "$sdist_path")"
-
-          python - "$wheel_abs" "$sdist_abs" "$RUNNER_TEMP_DIR" <<'PY'
+          python - dist "$RUNNER_TEMP_DIR" <<'PY'
           import pathlib
           import subprocess
           import sys
           import zipfile
 
-          wheel = pathlib.Path(sys.argv[1]).resolve()
-          sdist = pathlib.Path(sys.argv[2]).resolve()
-          temp_dir = pathlib.Path(sys.argv[3]).resolve()
+          dist_dir = pathlib.Path(sys.argv[1]).resolve()
+          wheels = sorted(dist_dir.glob("movement_core-*.whl"))
+          sdists = sorted(dist_dir.glob("movement_core-*.tar.gz"))
+          assert len(wheels) == 1, f"Expected 1 wheel in {dist_dir}, found {wheels}"
+          assert len(sdists) == 1, f"Expected 1 sdist in {dist_dir}, found {sdists}"
+          wheel = wheels[0].resolve()
+          sdist = sdists[0].resolve()
+          temp_dir = pathlib.Path(sys.argv[2]).resolve()
 
           with zipfile.ZipFile(wheel) as zf:
               names = zf.namelist()
@@ -217,7 +217,7 @@ jobs:
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4062332d914b5 # v5.6.0
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
