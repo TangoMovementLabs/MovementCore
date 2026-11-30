@@ -1,6 +1,6 @@
 # CI/CD Plan — MovementCore
 
-> **Important:** Automated checks and wheel/sdist build verification are active in CI. Package publication and CD remain gated on explicit founder approval.
+> **Important:** Automated CI checks and the tag-driven GitHub Release + PyPI Trusted Publishing workflow are defined in this repository. Production releases remain gated on explicit founder tag approval and PyPI Pending Publisher configuration.
 
 ## 1. Active CI ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml))
 
@@ -22,7 +22,17 @@
   - `uv build`
   - Isolated wheel install and import smoke test outside the checkout directory
 
-## 2. Future CD / Release Contract (Gated)
+## 2. Release & PyPI Publication ([`.github/workflows/release.yml`](../.github/workflows/release.yml))
 
-- Versioned public wheel/sdist release (`PyPI` or GitHub Release) only after explicit founder approval and scoped release credentials.
-- Downstream consumers (e.g., `TangoPostureOpenCommunity`) pin released immutable versions rather than unpublished branches.
+- **Tag-Triggered Release (`v*.*.*`):**
+  1. **`build-and-verify`**: Verifies `pyproject.toml` version matches `movement_core.__version__` and the pushed `v<version>` tag, runs `ruff`, `mypy`, `pytest`, builds the wheel and sdist (`uv build`), checks PEP 639 metadata and package contents (`py.typed`, `LICENSE`, `NOTICE`), and runs isolated wheel + sdist install smoke tests outside the checkout.
+  2. **`publish-pypi`**: Uses PyPI Trusted Publishing (OIDC via `id-token: write` inside the `pypi` GitHub environment, zero stored API tokens, PEP 740 attestations enabled) to publish `dist/*.whl` and `dist/*.tar.gz` to PyPI.
+  3. **`github-release`**: Generates `SHA256SUMS.txt` outside `dist/`, extracts release notes from `CHANGELOG.md`, and publishes the GitHub Release for the verified tag with wheel, sdist, and `SHA256SUMS.txt` attached.
+- **Pre-Release Validation (`workflow_dispatch`):** Supports `verify-only` (default dry run of `build-and-verify`) and `testpypi` (publishes via OIDC to the `testpypi` GitHub environment).
+- **One-Time PyPI Trusted Publisher Setup:** Register a Pending Publisher on PyPI (`https://pypi.org/manage/account/publishing/`) with:
+  - **PyPI Project Name:** `movement-core`
+  - **Owner:** `TangoMovementLabs`
+  - **Repository name:** `MovementCore`
+  - **Workflow name:** `release.yml`
+  - **Environment name:** `pypi`
+- **Downstream Consumer Contract:** Downstream consumers (e.g., `TangoPostureOpenCommunity`) pin released immutable versions (`movement-core==0.1.0`) rather than unpublished branches.
