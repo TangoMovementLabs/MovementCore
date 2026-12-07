@@ -520,6 +520,65 @@ def test_inferred_mixed_origin_fallback_plan_intermediates_and_torso_pixel_scale
         with pytest.raises(movement_core.ContractValidationError, match="sparse"):
             movement_core.envelope_to_frame_observation(sparse_candidate)
 
+    # Empty or None world_landmarks in ObservationEnvelope normalize to world_pose=None.
+    world_reg = MetricRegistry()
+    world_reg.register(
+        MetricDefinition("has_world_pose", "1.0", "flag"),
+        lambda ctx, _deps: MetricValue(
+            "has_world_pose",
+            "1.0",
+            "flag",
+            float(ctx.world_pose is not None),
+            QualityResult(True),
+            pose_origin=ctx.pose_origin,
+        ),
+    )
+    world_cfg = MetricExecutionConfig(requested_metrics=("has_world_pose",))
+    for wl in (None, {}):
+        env_no_world = movement_core.ObservationEnvelope(
+            schema_version=env_partial.schema_version,
+            session_id=env_partial.session_id,
+            timestamp_ms=env_partial.timestamp_ms,
+            source=env_partial.source,
+            coordinate_system=env_partial.coordinate_system,
+            persons=(
+                movement_core.PersonObservation(
+                    landmarks=_sample_pose(),
+                    detection_id="det-0",
+                    identity=env_partial.persons[0].identity,
+                    pose_origin="detected",
+                    world_landmarks=wl,
+                ),
+            ),
+        )
+        for candidate in (
+            env_no_world,
+            ingest_observation(movement_core.observation_to_json(env_no_world)),
+        ):
+            assert world_reg.evaluate_envelope(world_cfg, candidate).results["has_world_pose"].value == 0.0
+
+    env_with_world = movement_core.ObservationEnvelope(
+        schema_version=env_partial.schema_version,
+        session_id=env_partial.session_id,
+        timestamp_ms=env_partial.timestamp_ms,
+        source=env_partial.source,
+        coordinate_system=env_partial.coordinate_system,
+        persons=(
+            movement_core.PersonObservation(
+                landmarks=_sample_pose(),
+                detection_id="det-0",
+                identity=env_partial.persons[0].identity,
+                pose_origin="detected",
+                world_landmarks={"left_hip": Landmark(-0.1, 0.0, 0.95, 0.95, z=0.02)},
+            ),
+        ),
+    )
+    for candidate in (
+        env_with_world,
+        ingest_observation(movement_core.observation_to_json(env_with_world)),
+    ):
+        assert world_reg.evaluate_envelope(world_cfg, candidate).results["has_world_pose"].value == 1.0
+
     # 2) MC8-RR-02: Supplied plan with forged required_intermediates is rejected before callbacks run.
     resolved = reg.resolve_plan(["head_forward"])
     forged_meta = MetricExecutionPlan(

@@ -524,7 +524,7 @@ class MetricRegistry:
             }
         else:
             pose_map = dict(person.landmarks)
-        world = dict(person.world_landmarks) if person.world_landmarks is not None else None
+        world = dict(person.world_landmarks) if person.world_landmarks else None
         raw_inferred = valid.metadata.get("inferred_pose_origin_indices")
         inferred_indices = (
             {
