@@ -48,11 +48,28 @@ from .contracts import (
 )
 from .geometry import calculate, pixel, torso_axis_alignment, wrapped
 from .quality import reliable
+from .tracking import (
+    CORE_LANDMARKS,
+    AssignmentTrace,
+    SessionTracker,
+    TrackAnchor,
+    TrackCandidate,
+    TrackedFrame,
+    TrackedObservation,
+    TrackingConfig,
+    TrackingResult,
+    canonical_xy,
+    extract_pose_candidate,
+    filter_and_deduplicate_candidates,
+    filter_and_deduplicate_poses,
+    track_sequence,
+)
 
 __version__ = "0.1.0"
 
 __all__ = [
     "CONTRACT_VERSION",
+    "CORE_LANDMARKS",
     "ENVELOPE_SCHEMA_VERSION",
     "LANDMARK_PROFILE_COMPAT_19",
     "LANDMARK_PROFILE_MEDIAPIPE_33",
@@ -62,6 +79,7 @@ __all__ = [
     "VALID_IDENTITY_STATES",
     "VALID_POSE_ORIGINS",
     "VISUAL_EVIDENCE_METHODS",
+    "AssignmentTrace",
     "ContractValidationError",
     "CoordinateSystem",
     "ExternalTrackIdPolicy",
@@ -77,9 +95,20 @@ __all__ = [
     "PoseOrigin",
     "ProviderCapabilities",
     "QualityResult",
+    "SessionTracker",
+    "TrackAnchor",
+    "TrackCandidate",
+    "TrackedFrame",
+    "TrackedObservation",
+    "TrackingConfig",
+    "TrackingResult",
     "__version__",
     "calculate",
+    "canonical_xy",
     "envelope_to_frame_observation",
+    "extract_pose_candidate",
+    "filter_and_deduplicate_candidates",
+    "filter_and_deduplicate_poses",
     "frame_observation_to_envelope",
     "infer_pose_origin",
     "ingest_observation",
@@ -99,6 +128,7 @@ __all__ = [
     "tag_pose_origin",
     "timestamp_ms_to_seconds",
     "torso_axis_alignment",
+    "track_sequence",
     "validate_observation_envelope",
     "validate_observation_sequence",
     "wrapped",

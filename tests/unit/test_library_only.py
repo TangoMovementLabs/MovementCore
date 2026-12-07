@@ -10,6 +10,9 @@ from pathlib import Path
 from typing import Any
 
 from movement_core import (
+    FrameObservation,
+    Landmark,
+    SessionTracker,
     calculate,
     envelope_to_frame_observation,
     ingest_observation,
@@ -69,3 +72,46 @@ def test_concurrent_host_threads_ingest_distinct_sessions_without_cross_talk() -
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(run_host_job, [payload_a, payload_b, payload_a, payload_b]))
     assert results == [seq_a, seq_b, seq_a, seq_b]
+
+
+def test_concurrent_session_trackers_remain_strictly_isolated() -> None:
+    def _pose_at(cx: float) -> dict[str, Landmark]:
+        return {
+            "left_shoulder": Landmark(cx - 0.04, 0.35, 0.98, 0.98),
+            "right_shoulder": Landmark(cx + 0.04, 0.35, 0.98, 0.98),
+            "left_hip": Landmark(cx - 0.03, 0.62, 0.98, 0.98),
+            "right_hip": Landmark(cx + 0.03, 0.62, 0.98, 0.98),
+        }
+
+    def run_session(sid: str, x0: float, step: float) -> tuple[str, list[tuple[str, float]]]:
+        tracker = SessionTracker(sid)
+        summary: list[tuple[str, float]] = []
+        for idx in range(6):
+            obs = FrameObservation(
+                idx * 0.1, 640, 480, [_pose_at(x0 + idx * step), _pose_at(0.85 - idx * step)]
+            )
+            fr = tracker.process_observation(idx, obs)
+            assert len(fr.tracks) == 2
+            tr0 = fr.tracks[0]
+            assert tr0.identity.track_namespace == sid
+            assert tr0.candidate.hip_px is not None
+            summary.append((tr0.track_id, round(tr0.candidate.hip_px[0], 6)))
+        return sid, summary
+
+    seq_a = run_session("sess-alpha", 0.20, 0.02)
+    seq_b = run_session("sess-beta", 0.35, -0.01)
+    assert seq_a[1] != seq_b[1]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        out = list(
+            pool.map(
+                lambda args: run_session(*args),
+                [
+                    ("sess-alpha", 0.20, 0.02),
+                    ("sess-beta", 0.35, -0.01),
+                    ("sess-alpha", 0.20, 0.02),
+                    ("sess-beta", 0.35, -0.01),
+                ],
+            )
+        )
+    assert out == [seq_a, seq_b, seq_a, seq_b]
