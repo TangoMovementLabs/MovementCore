@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal
 
@@ -50,11 +51,67 @@ def _select_reliable_landmark_set(
     alternatives: tuple[tuple[str, ...], ...],
     confidence: float,
     preferred_side: object,
-) -> tuple[str, ...] | None:
+    *,
+    pose_origin: PoseOrigin,
+    allow_propagated: bool,
+) -> tuple[tuple[str, ...] | None, str]:
     ordered = _order_landmark_alternatives(alternatives, preferred_side)
+    saw_display = False
+    saw_propagated = False
     for lset in ordered:
-        if all(reliable(pose.get(name), confidence) for name in lset):
-            return lset
+        lms = [pose.get(name) for name in lset]
+        if not all(reliable(lm, confidence) for lm in lms):
+            continue
+        origins = [
+            normalize_pose_origin(getattr(lm, "origin", pose_origin), pose_origin)
+            for lm in lms
+            if lm is not None
+        ]
+        if any(orig == "display_interpolated" for orig in origins):
+            saw_display = True
+            continue
+        if any(orig == "propagated" for orig in origins) and not allow_propagated:
+            saw_propagated = True
+            continue
+        return lset, ""
+    if saw_display:
+        return None, "display_only_pose_not_measurable"
+    if saw_propagated:
+        return None, "propagated_pose_excluded_by_policy"
+    return None, "missing_or_unreliable_landmarks"
+
+
+def _measure_torso_pixels(
+    pose: Mapping[str, Landmark],
+    width: int,
+    height: int,
+    confidence: float,
+    *,
+    pose_origin: PoseOrigin,
+    allow_propagated: bool,
+) -> float | None:
+    def _usable(name: str) -> Landmark | None:
+        lm = pose.get(name)
+        if not reliable(lm, confidence) or lm is None:
+            return None
+        orig = normalize_pose_origin(getattr(lm, "origin", pose_origin), pose_origin)
+        if orig == "display_interpolated" or (orig == "propagated" and not allow_propagated):
+            return None
+        return lm
+
+    ls, rs = _usable("left_shoulder"), _usable("right_shoulder")
+    lh, rh = _usable("left_hip"), _usable("right_hip")
+    if ls is not None and rs is not None and lh is not None and rh is not None:
+        dx = ((ls.x + rs.x) * 0.5 - (lh.x + rh.x) * 0.5) * max(1, width - 1)
+        dy = ((lh.y + rh.y) * 0.5 - (ls.y + rs.y) * 0.5) * max(1, height - 1)
+        dist = math.hypot(dx, dy)
+        return dist if math.isfinite(dist) else None
+    for s_lm, h_lm in ((ls, lh), (rs, rh)):
+        if s_lm is not None and h_lm is not None:
+            dx = (s_lm.x - h_lm.x) * max(1, width - 1)
+            dy = (h_lm.y - s_lm.y) * max(1, height - 1)
+            dist = math.hypot(dx, dy)
+            return dist if math.isfinite(dist) else None
     return None
 
 
@@ -215,19 +272,31 @@ class MetricRegistry:
         eff_params = dict(params) if params is not None else {}
         preferred_side = eff_params.get("side")
 
-        # Validate that every plan node still exists in this registry before running.
+        # Validate supplied plans against current registry DAG before running any callback.
+        expected_plan = self.resolve_plan(plan.requested_metrics)
+        if len(plan.execution_order) != len(set(plan.execution_order)):
+            raise MetricRegistryError("Supplied MetricExecutionPlan contains duplicate nodes")
+        if set(plan.execution_order) != set(expected_plan.execution_order):
+            raise MetricRegistryError(
+                "Supplied MetricExecutionPlan does not match requested dependency closure"
+            )
+        order_pos = {mid: pos for pos, mid in enumerate(plan.execution_order)}
         for mid in plan.execution_order:
-            if mid not in self._entries:
-                raise UnknownMetricError(f"Unknown metric in plan: {mid!r}")
+            defn, _ = self._entries[mid]
+            for dep in defn.dependencies:
+                if order_pos[dep] >= order_pos[mid]:
+                    raise MetricRegistryError(
+                        f"Supplied MetricExecutionPlan violates dependency order: "
+                        f"{dep!r} before {mid!r}"
+                    )
 
         computed: dict[str, MetricValue] = {}
-        exec_counts: dict[str, int] = {}
+        exec_counts: dict[str, int] = {mid: 0 for mid in plan.execution_order}
 
         for mid in plan.execution_order:
             if mid in computed:
                 continue
             defn, fn = self._entries[mid]
-            exec_counts[mid] = 1
             metric_conf = max(float(eff_conf), defn.validity_policy.confidence)
             metric_allow_prop = eff_allow_prop or defn.validity_policy.allow_propagated
 
@@ -290,11 +359,13 @@ class MetricRegistry:
 
             selected_set: tuple[str, ...] | None = None
             if defn.required_landmark_sets:
-                selected_set = _select_reliable_landmark_set(
+                selected_set, lm_reason = _select_reliable_landmark_set(
                     pose,
                     defn.required_landmark_sets,
                     metric_conf,
                     preferred_side,
+                    pose_origin=eff_origin,
+                    allow_propagated=metric_allow_prop,
                 )
                 if selected_set is None:
                     computed[mid] = MetricValue(
@@ -302,7 +373,27 @@ class MetricRegistry:
                         version=defn.version,
                         unit=defn.unit,
                         value=None,
-                        quality=QualityResult(False, "missing_or_unreliable_landmarks"),
+                        quality=QualityResult(False, lm_reason),
+                        pose_origin=eff_origin,
+                    )
+                    continue
+
+            if defn.validity_policy.min_torso_pixels > 0.0:
+                torso_px = _measure_torso_pixels(
+                    pose,
+                    width,
+                    height,
+                    metric_conf,
+                    pose_origin=eff_origin,
+                    allow_propagated=metric_allow_prop,
+                )
+                if torso_px is None or torso_px < defn.validity_policy.min_torso_pixels:
+                    computed[mid] = MetricValue(
+                        metric_id=defn.metric_id,
+                        version=defn.version,
+                        unit=defn.unit,
+                        value=None,
+                        quality=QualityResult(False, "torso_below_min_pixels"),
                         pose_origin=eff_origin,
                     )
                     continue
@@ -319,6 +410,7 @@ class MetricRegistry:
                 params=eff_params,
                 selected_landmark_set=selected_set,
             )
+            exec_counts[mid] = 1
             try:
                 val = fn(ctx, dep_map)
             except ValueError as exc:
@@ -337,8 +429,7 @@ class MetricRegistry:
         out_results = {
             mid: computed[mid]
             for mid in plan.execution_order
-            if mid in req_set or (eff_include_inter and not self._entries[mid][0].intermediate)
-            or (eff_include_inter and self._entries[mid][0].intermediate)
+            if mid in req_set or eff_include_inter
         }
         return MetricExecutionResult(
             plan=plan,

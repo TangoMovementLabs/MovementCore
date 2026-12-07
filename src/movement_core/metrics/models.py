@@ -52,7 +52,7 @@ class MetricValidityPolicy:
 
     confidence: float = 0.5
     allow_propagated: bool = False
-    min_torso_pixels: float = 1.0
+    min_torso_pixels: float = 0.0
 
     def __post_init__(self) -> None:
         conf = _require_finite_nonneg(self.confidence, "MetricValidityPolicy.confidence")

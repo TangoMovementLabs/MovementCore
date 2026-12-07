@@ -18,6 +18,7 @@ from movement_core import (
     MetricDependencyCycleError,
     MetricEvaluationContext,
     MetricExecutionConfig,
+    MetricExecutionPlan,
     MetricPlugin,
     MetricRegistry,
     MetricRegistryError,
@@ -280,3 +281,99 @@ def test_plugin_interface_works_without_core_importing_consumers() -> None:
     # Verify unused frame contract sanity
     obs = FrameObservation(0.0, 640, 480, [_sample_pose()])
     assert len(obs.poses) == 1
+
+
+def test_mixed_landmark_origins_supplied_plan_validation_min_torso_and_callback_counts() -> None:
+    reg = create_default_registry()
+
+    # 1) Mixed per-landmark origins: display_interpolated left_ear must not be measured;
+    #    sagittal fallback selects clean detected right_* landmarks; torso_axis_tilt also safe.
+    mixed_pose = _sample_pose()
+    mixed_pose["left_ear"] = Landmark(0.48, 0.18, 0.98, 0.98, origin="display_interpolated")
+    res_mixed = reg.execute(
+        MetricExecutionConfig(requested_metrics=("head_forward",)),
+        mixed_pose,
+        640,
+        480,
+        params={"side": "left"},
+    )
+    assert res_mixed.results["head_forward"].quality.valid is True
+    assert res_mixed.results["head_forward"].landmark_set_used == (
+        "right_ear",
+        "right_shoulder",
+        "right_hip",
+    )
+
+    # If both ears are display_interpolated, head_forward fails explicitly without callback invocation.
+    both_disp = dict(mixed_pose)
+    both_disp["right_ear"] = Landmark(0.54, 0.18, 0.98, 0.98, origin="display_interpolated")
+    res_disp_mixed = reg.execute(
+        MetricExecutionConfig(requested_metrics=("head_forward",)),
+        both_disp,
+        640,
+        480,
+    )
+    assert res_disp_mixed.results["head_forward"].quality.valid is False
+    assert (
+        res_disp_mixed.results["head_forward"].quality.reason
+        == "dependency_unavailable:sagittal_posture_bundle:display_only_pose_not_measurable"
+    )
+    assert res_disp_mixed.execution_counts == {"sagittal_posture_bundle": 0, "head_forward": 0}
+
+    # 2) Forged MetricExecutionPlan with unrequested node must fail before any callback runs.
+    forged = MetricExecutionPlan(
+        requested_metrics=("head_forward",),
+        execution_order=("sagittal_posture_bundle", "head_forward", "knee_flexion"),
+        required_intermediates=("sagittal_posture_bundle",),
+    )
+    with pytest.raises(MetricRegistryError, match="dependency closure"):
+        reg.execute(forged, _sample_pose(), 640, 480)
+
+    # 3) Stale cached plan after overwrite introduces new dependency or cycle must raise typed error.
+    mreg = MetricRegistry()
+    mreg.register(
+        MetricDefinition("a", "1.0", "u"),
+        lambda ctx, deps: MetricValue("a", "1.0", "u", 1.0, QualityResult(True)),
+    )
+    mreg.register(
+        MetricDefinition("b", "1.0", "u"),
+        lambda ctx, deps: MetricValue("b", "1.0", "u", 2.0, QualityResult(True)),
+    )
+    stale_plan = mreg.resolve_plan(["a"])
+    mreg.register(
+        MetricDefinition("a", "1.0", "u", dependencies=("b",)),
+        lambda ctx, deps: MetricValue("a", "1.0", "u", 3.0, QualityResult(True)),
+        overwrite=True,
+    )
+    with pytest.raises(MetricRegistryError, match="dependency closure"):
+        mreg.execute(stale_plan, {}, 640, 480)
+    mreg.register(
+        MetricDefinition("b", "1.0", "u", dependencies=("a",)),
+        lambda ctx, deps: MetricValue("b", "1.0", "u", 4.0, QualityResult(True)),
+        overwrite=True,
+    )
+    with pytest.raises(MetricDependencyCycleError, match="a -> b -> a"):
+        mreg.execute(stale_plan, {}, 640, 480)
+
+    # 4) min_torso_pixels rejects empty or undersized torsos before invoking callback.
+    floor_calls = 0
+
+    def _floor_fn(ctx: MetricEvaluationContext, deps: Mapping[str, MetricValue]) -> MetricValue:
+        nonlocal floor_calls
+        floor_calls += 1
+        return MetricValue("torso_gated", "1.0", "u", 1.0, QualityResult(True))
+
+    mreg.register(
+        MetricDefinition(
+            "torso_gated",
+            "1.0",
+            "u",
+            validity_policy=MetricValidityPolicy(min_torso_pixels=10_000.0),
+        ),
+        _floor_fn,
+    )
+    floor_res = mreg.execute(MetricExecutionConfig(requested_metrics=("torso_gated",)), {}, 640, 480)
+    assert floor_calls == 0
+    assert floor_res.execution_counts == {"torso_gated": 0}
+    assert floor_res.results["torso_gated"].quality.valid is False
+    assert floor_res.results["torso_gated"].quality.reason == "torso_below_min_pixels"
