@@ -1,0 +1,87 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tangomovementlabs.org/schemas/movement_core/observation_sequence.v1.schema.json",
+  "title": "MovementCore ObservationSequence v1.0",
+  "description": "Ordered sequence of portable ObservationEnvelope records with external track ID policy, provider capabilities, and manual anchors.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "session_id",
+    "source",
+    "observations"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "session_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "source": {
+      "$ref": "observation_envelope.v1.schema.json#/$defs/ObservationSource"
+    },
+    "observations": {
+      "type": "array",
+      "items": {
+        "$ref": "observation_envelope.v1.schema.json"
+      }
+    },
+    "tracking_policy": {
+      "type": "string",
+      "enum": ["validate_and_preserve", "reassociate", "ignore"]
+    },
+    "capabilities": {
+      "oneOf": [
+        { "type": "null" },
+        { "$ref": "#/$defs/ProviderCapabilities" }
+      ]
+    },
+    "anchors": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ManualAnchor"
+      }
+    }
+  },
+  "$defs": {
+    "ProviderCapabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "model_version", "landmark_schema", "supported_landmarks"],
+      "properties": {
+        "provider": { "type": "string", "minLength": 1 },
+        "model_version": { "type": "string", "minLength": 1 },
+        "landmark_schema": { "type": "string", "minLength": 1 },
+        "supported_landmarks": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "coordinate_systems": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "enum": ["image_normalized", "image_pixels", "world_person_local"]
+          }
+        },
+        "supports_world_landmarks": { "type": "boolean" },
+        "supports_multi_person": { "type": "boolean" }
+      }
+    },
+    "ManualAnchor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["timestamp_ms", "track_id", "label"],
+      "properties": {
+        "timestamp_ms": { "type": "integer", "minimum": 0 },
+        "track_id": { "type": "string", "minLength": 1 },
+        "label": { "type": "string", "minLength": 1 },
+        "anchor_id": { "type": ["string", "null"], "minLength": 1 },
+        "source": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}
