@@ -24,6 +24,7 @@ from movement_core import (
     MEDIAPIPE_MODEL_MANIFEST,
     AppearanceDescriptor,
     BoundingBox,
+    ContractValidationError,
     FrameObservation,
     MediaPipePoseProvider,
     MissingOptionalDependencyError,
@@ -40,12 +41,14 @@ from movement_core import (
 )
 
 
-def _fake_landmarks(offset: float = 0.0, *, count: int = 33) -> list[SimpleNamespace]:
+def _fake_landmarks(
+    offset: float = 0.0, *, count: int = 33, z_value: float | None = None
+) -> list[SimpleNamespace]:
     return [
         SimpleNamespace(
             x=min(0.95, 0.1 + 0.01 * i + offset),
             y=min(0.95, 0.15 + 0.015 * i),
-            z=-0.05 + 0.002 * i,
+            z=(None if z_value is None and i == 0 else (-0.05 + 0.002 * i if z_value is None else z_value)),
             visibility=0.95,
             presence=0.92,
         )
@@ -219,6 +222,7 @@ def test_mediapipe_provider_inference_bgr_timestamps_envelopes_and_lifecycle(
     assert provider.model_hash == digest
     assert provider.capabilities.provider == "mediapipe"
     assert provider.capabilities.landmark_schema == "compat_19"
+    assert provider.capabilities.coordinate_systems == ("image_normalized",)
     assert provider.capabilities.supports_world_landmarks is True
     assert provider.capabilities.supports_multi_person is True
 
@@ -238,6 +242,7 @@ def test_mediapipe_provider_inference_bgr_timestamps_envelopes_and_lifecycle(
         assert obs0.width == 64 and obs0.height == 48
         assert len(obs0.poses) == 2
         assert len(obs0.world_poses) == 2
+        assert obs0.world_poses[0]["nose"].z is None
         assert set(obs0.poses[0]) == set(LANDMARK_PROFILE_COMPAT_19)
         assert obs0.pose_origin_at(0) == "detected"
         assert det.calls[0][1] == 0
@@ -247,14 +252,26 @@ def test_mediapipe_provider_inference_bgr_timestamps_envelopes_and_lifecycle(
         provider.estimate(bgr, 0.0)
         assert det.calls[1][1] == 1
 
-        # Envelope output validates cleanly and preserves source + model hash
+        # Envelope output validates cleanly, preserves source/model_hash & null world depth
         env = provider.estimate_envelope(bgr, 0.05, session_id="stage4-sess")
         validate_observation_envelope(env)
         assert env.source.model_hash == digest
         assert env.source.landmark_schema == "compat_19"
         assert len(env.persons) == 2
+        assert env.persons[0].world_landmarks is not None
+        assert env.persons[0].world_landmarks["nose"].z is None
         assert all(p.track_id is None and p.identity.visually_verified is False for p in env.persons)
         assert observation_from_json(observation_to_json(env)) == env
+
+        # Unsupported coordinate_system fails before detector invocation or timestamp mutation
+        calls_before = len(det.calls)
+        last_ms_before = provider.last_ms
+        with pytest.raises(ContractValidationError, match="image_normalized"):
+            provider.estimate_envelope(
+                bgr, 0.10, session_id="stage4-sess", coordinate_system="world_person_local"
+            )
+        assert len(det.calls) == calls_before
+        assert provider.last_ms == last_ms_before
 
         # Input guards
         with pytest.raises(ValueError, match="timestamp"):

@@ -12,6 +12,7 @@ import numpy as np
 from movement_core.contracts import (
     LANDMARK_PROFILE_COMPAT_19,
     LANDMARK_PROFILE_MEDIAPIPE_33,
+    ContractValidationError,
     CoordinateSystem,
     FrameObservation,
     Landmark,
@@ -120,7 +121,7 @@ class MediaPipePoseProvider:
             model_version=MEDIAPIPE_MODEL_MANIFEST[config.variant]["version"],
             landmark_schema=config.landmark_profile,
             supported_landmarks=supported_lms,
-            coordinate_systems=("image_normalized", "world_person_local"),
+            coordinate_systems=("image_normalized",),
             supports_world_landmarks=True,
             supports_multi_person=config.num_poses > 1,
         )
@@ -237,7 +238,7 @@ class MediaPipePoseProvider:
                                     getattr(landmarks[i], "presence", None),
                                 )
                             ),
-                            float(getattr(w_landmarks[i], "z", 0.0) or 0.0),
+                            _opt_float(getattr(w_landmarks[i], "z", None)),
                             origin="detected",
                         )
                         for name, i in self._index_map.items()
@@ -264,6 +265,12 @@ class MediaPipePoseProvider:
         coordinate_system: CoordinateSystem = "image_normalized",
     ) -> ObservationEnvelope:
         """Run inference and emit a strictly validated Stage 2 ``ObservationEnvelope``."""
+        if self._closed:
+            raise RuntimeError("MediaPipePoseProvider has been closed")
+        if coordinate_system != "image_normalized":
+            raise ContractValidationError(
+                f"MediaPipePoseProvider.estimate_envelope only supports coordinate_system='image_normalized', got {coordinate_system!r}"
+            )
         obs = self.estimate(image, timestamp)
         return frame_observation_to_envelope(
             obs,
