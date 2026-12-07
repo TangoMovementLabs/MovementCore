@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -76,6 +77,8 @@ class _TrackState:
         self.last_time = timestamp
         if cand.torso_length_px is not None:
             self.scale_history.append(cand.torso_length_px)
+            if len(self.scale_history) > cfg.scale_window:
+                del self.scale_history[: -cfg.scale_window]
         self.gap_broken = False
 
 
@@ -189,15 +192,15 @@ class SessionTracker:
         self._next_track_seq = 1
         self._active_tracks: dict[str, _TrackState] = {}
         self._slot_to_track: dict[str, str] = {}
-        self._terminated_ids: list[str] = []
-        self._terminated_set: set[str] = set()
+        hist_cap = self.config.max_history_frames
+        self._terminated_ids: deque[str] = deque(maxlen=hist_cap)
         self._has_seen_any_track = False
         self._cut_blocked_slots: set[str] = set()
         self._prev_ts: float | None = None
 
-        self._frames: list[TrackedFrame] = []
-        self._diagnostics: list[dict[str, Any]] = []
-        self._traces: list[AssignmentTrace] = []
+        self._frames: deque[TrackedFrame] = deque(maxlen=hist_cap)
+        self._diagnostics: deque[dict[str, Any]] = deque(maxlen=hist_cap)
+        self._traces: deque[AssignmentTrace] = deque(maxlen=hist_cap)
 
     @property
     def terminated_track_ids(self) -> tuple[str, ...]:
@@ -215,19 +218,23 @@ class SessionTracker:
         return tuple(self._traces)
 
     def _allocate_track_id(self) -> str:
-        while True:
-            tid = f"t{self._next_track_seq:03d}"
-            self._next_track_seq += 1
-            if tid not in self._terminated_set and tid not in self._active_tracks:
-                return tid
+        tid = f"t{self._next_track_seq:03d}"
+        self._next_track_seq += 1
+        return tid
+
+    def _terminate_track(self, tid: str, reason: str) -> None:
+        st = self._active_tracks.pop(tid, None)
+        if st is None:
+            return
+        st.status = "terminated"
+        st.reset_reason = reason
+        if st.slot is not None and self._slot_to_track.get(st.slot) == tid:
+            self._slot_to_track.pop(st.slot, None)
+        self._terminated_ids.append(tid)
 
     def _terminate_all_active(self, reason: str) -> None:
         for tid in list(self._active_tracks):
-            st = self._active_tracks.pop(tid)
-            st.status = "terminated"
-            st.reset_reason = reason
-            self._terminated_ids.append(tid)
-            self._terminated_set.add(tid)
+            self._terminate_track(tid, reason)
         self._slot_to_track.clear()
 
     def _build_identity(
@@ -338,7 +345,16 @@ class SessionTracker:
         cut_reason = "frame_gap" if shot_cut else None
         self._prev_ts = t
 
-        if not shot_cut and candidates and self._active_tracks:
+        if shot_cut:
+            frame_diags.append(
+                {
+                    "type": "shot_cut",
+                    "timestamp": t,
+                    "frame_index": frame_index,
+                    "message": f"Shot or camera cut detected (gap/timestamp reset) at {t:.2f}s.",
+                }
+            )
+        elif candidates and self._active_tracks:
             active_hips = [
                 st for st in self._active_tracks.values() if st.last_hip_px is not None
             ]
@@ -379,25 +395,44 @@ class SessionTracker:
                 if (t - st.last_time) > max(0.60, 3.0 * cfg.max_observation_gap_s):
                     st.vel_px = (0.0, 0.0)
 
-        # Match explicit anchors
-        anchored_by_slot: dict[str, TrackCandidate] = {}
-        claimed_by_anchor: set[int] = set()
+        # Match explicit anchors before mutating state so resolved contradictions fail atomically.
+        matched_anchors: list[tuple[int, TrackAnchor, TrackCandidate]] = []
+        claimed_by_det: dict[int, TrackAnchor] = {}
+        claimed_by_slot: dict[str, int] = {}
         for idx_a, anc in enumerate(self._pending_anchors):
             if idx_a in self._consumed_anchors:
                 continue
-            matches_frame = anc.frame_index == frame_index or abs(anc.timestamp - t) <= 0.15
+            matches_frame = (
+                anc.frame_index == frame_index
+                if anc.frame_index is not None
+                else abs(anc.timestamp - t) <= 0.15
+            )
             if not matches_frame:
                 continue
             matched = _match_anchor_to_candidate(anc, candidates, width, height)
             if matched is None:
                 continue
-            if matched.detection_index in claimed_by_anchor:
-                rejection_reasons.append("contradictory_anchor_target")
-                continue
+            prev_anc = claimed_by_det.get(matched.detection_index)
+            if prev_anc is not None and prev_anc.slot != anc.slot:
+                raise ValueError(
+                    f"Contradictory anchors resolve slots {prev_anc.slot!r} and {anc.slot!r} "
+                    f"to the same detection {matched.detection_index} at frame {frame_index}"
+                )
+            prev_det = claimed_by_slot.get(anc.slot)
+            if prev_det is not None and prev_det != matched.detection_index:
+                raise ValueError(
+                    f"Contradictory anchors resolve slot {anc.slot!r} "
+                    f"to multiple detections at frame {frame_index}"
+                )
+            claimed_by_det[matched.detection_index] = anc
+            claimed_by_slot[anc.slot] = matched.detection_index
+            matched_anchors.append((idx_a, anc, matched))
+
+        anchored_by_slot: dict[str, TrackCandidate] = {}
+        for idx_a, anc, matched in matched_anchors:
+            self._consumed_anchors.add(idx_a)
             if anc.slot not in anchored_by_slot:
                 anchored_by_slot[anc.slot] = matched
-                claimed_by_anchor.add(matched.detection_index)
-                self._consumed_anchors.add(idx_a)
 
         used_indices: set[int] = set()
         tracks_out: list[TrackedObservation] = []
@@ -418,6 +453,18 @@ class SessionTracker:
                 st.status = "reacquired" if st.status in ("occluded", "lost") else "confirmed"
                 st.update(t, anc_cand, cfg)
             else:
+                # Supersede matching tentative unanchored track so anchors never duplicate tracks.
+                unanchored_cands = [
+                    (
+                        _assignment_cost(ust, anc_cand, t, default_scale, cfg),
+                        ust.track_id,
+                    )
+                    for ust in self._active_tracks.values()
+                    if ust.slot is None
+                ]
+                unanchored_cands.sort(key=lambda item: item[0])
+                if unanchored_cands and unanchored_cands[0][0] <= cfg.max_innovation_torso_lengths * 2.0:
+                    self._terminate_track(unanchored_cands[0][1], "manual_anchor_rebound")
                 st = self._create_track(
                     t,
                     anc_cand,
@@ -439,6 +486,18 @@ class SessionTracker:
                     gap_seconds=gap_s,
                 )
             )
+
+        if anchored_by_slot:
+            # Retire any remaining tentative unanchored tracks once blocked slots clear or cap reached.
+            unanchored_ids = [tid for tid, st in self._active_tracks.items() if st.slot is None]
+            if not self._cut_blocked_slots:
+                for tid in unanchored_ids:
+                    self._terminate_track(tid, "superseded_by_manual_anchor")
+            elif len(self._active_tracks) > cfg.max_tracks:
+                for tid in unanchored_ids:
+                    if len(self._active_tracks) <= cfg.max_tracks:
+                        break
+                    self._terminate_track(tid, "superseded_by_manual_anchor")
 
         rem_cands = [c for c in candidates if c.detection_index not in used_indices]
         unmatched_active = [
@@ -668,8 +727,11 @@ class SessionTracker:
                         )
                     )
 
-        if self._cut_blocked_slots and tracks_out and any(tr.slot is None for tr in tracks_out):
-            # Keep identity_break surfaced until blocked slots are explicitly anchored.
+        if self._cut_blocked_slots and (
+            shot_cut or (tracks_out and any(tr.slot is None for tr in tracks_out))
+        ):
+            # Surface identity_break on unresolved cut frames (including empty frames)
+            # and on subsequent unanchored observations until slots are re-anchored.
             identity_break = True
 
         remaining_unassigned = tuple(
@@ -750,7 +812,24 @@ def track_sequence(
     | None = None,
 ) -> TrackingResult:
     """Track persistent identities across an ordered sequence of frames."""
-    tracker = SessionTracker(session_id=session_id, config=config, anchors=anchors)
+    seq_config = config or TrackingConfig()
+    tracker = SessionTracker(session_id=session_id, config=seq_config, anchors=anchors)
+    frames_acc: list[TrackedFrame] = []
+    diags_acc: list[dict[str, Any]] = []
+    traces_acc: list[AssignmentTrace] = []
+    seen_track_order: list[str] = []
+    seen_track_set: set[str] = set()
+
+    def _record(fr: TrackedFrame) -> None:
+        frames_acc.append(fr)
+        diags_acc.extend(fr.diagnostics)
+        if fr.trace is not None:
+            traces_acc.append(fr.trace)
+        for tr in fr.tracks:
+            if tr.track_id not in seen_track_set:
+                seen_track_set.add(tr.track_id)
+                seen_track_order.append(tr.track_id)
+
     if preextracted_candidates is not None:
         sorted_cands = sorted(preextracted_candidates, key=lambda item: (float(item[1]), item[0]))
         for frame_index, ts, w, h, cands in sorted_cands:
@@ -762,10 +841,18 @@ def track_sequence(
                 duplicate_max_distance_torso_lengths=tracker.config.duplicate_max_distance_torso_lengths,
                 analysis_region=analysis_region,
             )
-            tracker.process_candidates(frame_index, ts, w, h, filtered)
-        return tracker.result()
+            _record(tracker.process_candidates(frame_index, ts, w, h, filtered))
+    else:
+        sorted_obs = sorted(observations, key=lambda item: (float(item[1].timestamp), item[0]))
+        for frame_index, obs in sorted_obs:
+            _record(tracker.process_observation(frame_index, obs, analysis_region=analysis_region))
 
-    sorted_obs = sorted(observations, key=lambda item: (float(item[1].timestamp), item[0]))
-    for frame_index, obs in sorted_obs:
-        tracker.process_observation(frame_index, obs, analysis_region=analysis_region)
-    return tracker.result()
+    active_at_end = set(tracker._active_tracks)
+    terminated = tuple(tid for tid in seen_track_order if tid not in active_at_end)
+    return TrackingResult(
+        session_id=tracker.session_id,
+        frames=tuple(frames_acc),
+        diagnostics=tuple(diags_acc),
+        traces=tuple(traces_acc),
+        terminated_track_ids=terminated,
+    )

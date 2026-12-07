@@ -212,3 +212,65 @@ def test_elliptical_360_giro_with_four_frame_gap_preserves_and_exports_valid_env
             assert all(tr.identity.visually_verified is True for tr in fr.tracks)
         if i == 20:
             assert all(tr.identity.visually_verified is False for tr in fr.tracks)
+
+
+def test_frame_indexed_and_delayed_anchors_and_conflicting_resolved_targets() -> None:
+    # 1) Exact frame_index anchor does not fire prematurely on adjacent timestamps.
+    tr = SessionTracker(
+        "anchor-scope",
+        anchors=[
+            TrackAnchor(slot="A", timestamp=1.8, frame_index=2, pose_index=1),
+            TrackAnchor(slot="B", timestamp=1.8, frame_index=2, pose_index=0),
+        ],
+    )
+    f0 = tr.process_observation(0, FrameObservation(0.0, 640, 480, [_pose(0.30), _pose(0.70)]))
+    assert f0.slot_map == {"A": "t001", "B": "t002"}
+    cut = tr.process_observation(1, FrameObservation(1.7, 640, 480, [_pose(0.30), _pose(0.70)]))
+    assert cut.shot_cut is True
+    assert cut.identity_break is True
+    assert cut.slot_map == {}
+
+    # 2) Delayed post-cut anchors supersede tentative unanchored tracks cleanly for subsequent frames.
+    anchored = tr.process_observation(2, FrameObservation(1.8, 640, 480, [_pose(0.30), _pose(0.70)]))
+    assert anchored.identity_break is False
+    assert anchored.slot_map == {"A": "t005", "B": "t006"}
+    follow = tr.process_observation(3, FrameObservation(1.9, 640, 480, [_pose(0.30), _pose(0.70)]))
+    assert follow.identity_break is False
+    assert {obs.slot for obs in follow.tracks} == {"A", "B"}
+    assert set(tr.terminated_track_ids) == {"t001", "t002", "t003", "t004"}
+
+    # 3) Empty cut frame flags both shot_cut=True and identity_break=True.
+    empty_tr = SessionTracker("empty-cut")
+    empty_tr.process_observation(0, FrameObservation(0.0, 640, 480, [_pose(0.30), _pose(0.70)]))
+    cut_empty = empty_tr.process_observation(1, FrameObservation(1.7, 640, 480, []))
+    assert cut_empty.shot_cut is True
+    assert cut_empty.identity_break is True
+    assert empty_tr.terminated_track_ids == ("t001", "t002")
+
+    # 4) Different anchor modes resolving to the same detection fail with ValueError.
+    conflict_tr = SessionTracker(
+        "conflict-target",
+        anchors=[
+            TrackAnchor(slot="A", timestamp=0.0, frame_index=0, pose_index=0),
+            TrackAnchor(slot="B", timestamp=0.0, frame_index=0, hip_xy=(0.30, 0.62)),
+        ],
+    )
+    with pytest.raises(ValueError, match="Contradictory anchors"):
+        conflict_tr.process_observation(
+            0, FrameObservation(0.0, 640, 480, [_pose(0.30), _pose(0.70)])
+        )
+
+
+def test_live_session_history_and_scale_window_are_bounded() -> None:
+    cfg = TrackingConfig(scale_window=4, max_history_frames=6)
+    tr = SessionTracker("bounded-live", config=cfg)
+    for i in range(25):
+        fr = tr.process_observation(
+            i, FrameObservation(i * 0.1, 640, 480, [_pose(0.25 + 0.005 * i), _pose(0.75 - 0.005 * i)])
+        )
+        assert len(fr.tracks) == 2
+    res = tr.result()
+    assert len(res.frames) == 6
+    assert len(res.traces) == 6
+    for st in tr._active_tracks.values():
+        assert len(st.scale_history) <= 4

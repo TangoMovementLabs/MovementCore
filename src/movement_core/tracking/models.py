@@ -76,6 +76,7 @@ class TrackingConfig:
     shot_cut_jump_torso_lengths: float = 1.50
     shot_cut_jump_fraction: float = 0.60
     max_tracks: int = 2
+    max_history_frames: int | None = 4096
     algorithm_version: str = "mc_motion_v1"
     allow_unanchored_post_cut_rebind: bool = False
 
@@ -121,6 +122,12 @@ class TrackingConfig:
             raise ValueError("TrackingConfig.shot_cut_jump_fraction must be <= 1.0")
         if isinstance(self.max_tracks, bool) or self.max_tracks < 1:
             raise ValueError("TrackingConfig.max_tracks must be >= 1")
+        if self.max_history_frames is not None and (
+            isinstance(self.max_history_frames, bool)
+            or not isinstance(self.max_history_frames, int)
+            or self.max_history_frames < 0
+        ):
+            raise ValueError("TrackingConfig.max_history_frames must be a non-negative int or None")
         if not isinstance(self.algorithm_version, str) or not self.algorithm_version.strip():
             raise ValueError("TrackingConfig.algorithm_version must be a non-empty string")
         if not isinstance(self.allow_unanchored_post_cut_rebind, bool):
