@@ -507,10 +507,20 @@ class MetricRegistry:
             if person_index < len(frame.world_poses) and frame.world_poses[person_index]
             else None
         )
+        raw_inferred = envelope.metadata.get("inferred_pose_origin_indices")
+        inferred_indices = (
+            {
+                item
+                for item in raw_inferred
+                if isinstance(item, int) and not isinstance(item, bool)
+            }
+            if isinstance(raw_inferred, Sequence) and not isinstance(raw_inferred, str | bytes)
+            else set()
+        )
         explicit_origin: PoseOrigin | None = (
-            normalize_pose_origin(frame.pose_origins[person_index])
-            if 0 <= person_index < len(frame.pose_origins)
-            else None
+            None
+            if person_index in inferred_indices
+            else normalize_pose_origin(envelope.persons[person_index].pose_origin)
         )
         return self.execute(
             plan_or_config,

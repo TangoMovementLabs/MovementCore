@@ -976,7 +976,10 @@ def frame_observation_to_envelope(
             "frame_observation_to_envelope only supports coordinate_system='image_normalized'"
         )
     persons: list[PersonObservation] = []
+    inferred_indices: list[int] = []
     for idx, pose in enumerate(obs.poses):
+        if idx >= len(obs.pose_origins):
+            inferred_indices.append(idx)
         world = (
             dict(obs.world_poses[idx])
             if idx < len(obs.world_poses) and obs.world_poses[idx]
@@ -997,6 +1000,9 @@ def frame_observation_to_envelope(
                 world_landmarks=world,
             )
         )
+    metadata: dict[str, Any] = (
+        {"inferred_pose_origin_indices": inferred_indices} if inferred_indices else {}
+    )
     return validate_observation_envelope(
         ObservationEnvelope(
             schema_version=ENVELOPE_SCHEMA_VERSION,
@@ -1013,6 +1019,7 @@ def frame_observation_to_envelope(
             coordinate_system=coordinate_system,
             persons=tuple(persons),
             calibration_ref=calibration_ref,
+            metadata=metadata,
         )
     )
 
@@ -1049,7 +1056,22 @@ def envelope_to_frame_observation(env: ObservationEnvelope) -> FrameObservation:
         ]
     else:
         poses = [dict(p.landmarks) for p in valid.persons]
-    pose_origins: list[PoseOrigin] = [p.pose_origin for p in valid.persons]
+    raw_inferred = valid.metadata.get("inferred_pose_origin_indices")
+    inferred_indices = (
+        [
+            item
+            for item in raw_inferred
+            if isinstance(item, int) and not isinstance(item, bool) and 0 <= item < len(valid.persons)
+        ]
+        if isinstance(raw_inferred, Sequence) and not isinstance(raw_inferred, str | bytes)
+        else []
+    )
+    if inferred_indices:
+        pose_origins: list[PoseOrigin] = [
+            valid.persons[i].pose_origin for i in range(min(inferred_indices))
+        ]
+    else:
+        pose_origins = [p.pose_origin for p in valid.persons]
     has_world = any(p.world_landmarks is not None for p in valid.persons)
     world_poses = (
         [dict(p.world_landmarks) if p.world_landmarks is not None else {} for p in valid.persons]

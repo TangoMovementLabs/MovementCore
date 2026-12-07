@@ -427,6 +427,29 @@ def test_inferred_mixed_origin_fallback_plan_intermediates_and_torso_pixel_scale
         "right_hip",
     )
 
+    # Omitted pose_origins in FrameObservation preserves inferred provenance across envelope
+    # conversion, JSON round-trip, reverse adapter, and evaluate_envelope().
+    env_omitted = movement_core.frame_observation_to_envelope(
+        FrameObservation(0.0, 640, 480, [mixed_prop])
+    )
+    assert movement_core.envelope_to_frame_observation(env_omitted).pose_origins == []
+    for env_candidate in (
+        env_omitted,
+        ingest_observation(movement_core.observation_to_json(env_omitted)),
+    ):
+        omitted_res = reg.evaluate_envelope(
+            cfg, env_candidate, person_index=0, params={"side": "left"}
+        )
+        assert omitted_res == inferred_res
+        assert omitted_res.results["head_forward"].quality.valid is True
+        assert omitted_res.results["head_forward"].landmark_set_used == (
+            "right_ear",
+            "right_shoulder",
+            "right_hip",
+        )
+        assert omitted_res.results["head_forward"].pose_origin == "detected"
+        assert omitted_res.execution_counts == {"sagittal_posture_bundle": 1, "head_forward": 1}
+
     # 2) MC8-RR-02: Supplied plan with forged required_intermediates is rejected before callbacks run.
     resolved = reg.resolve_plan(["head_forward"])
     forged_meta = MetricExecutionPlan(
