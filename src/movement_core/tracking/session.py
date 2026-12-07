@@ -338,6 +338,39 @@ class SessionTracker:
         frame_diags: list[dict[str, Any]] = []
         rejection_reasons: list[str] = []
 
+        # Resolve and validate explicit anchors before mutating any session timing, cut, or track state.
+        matched_anchors: list[tuple[int, TrackAnchor, TrackCandidate]] = []
+        claimed_by_det: dict[int, TrackAnchor] = {}
+        claimed_by_slot: dict[str, int] = {}
+        for idx_a, anc in enumerate(self._pending_anchors):
+            if idx_a in self._consumed_anchors:
+                continue
+            matches_frame = (
+                anc.frame_index == frame_index
+                if anc.frame_index is not None
+                else abs(anc.timestamp - t) <= 0.15
+            )
+            if not matches_frame:
+                continue
+            matched = _match_anchor_to_candidate(anc, candidates, width, height)
+            if matched is None:
+                continue
+            prev_anc = claimed_by_det.get(matched.detection_index)
+            if prev_anc is not None and prev_anc.slot != anc.slot:
+                raise ValueError(
+                    f"Contradictory anchors resolve slots {prev_anc.slot!r} and {anc.slot!r} "
+                    f"to the same detection {matched.detection_index} at frame {frame_index}"
+                )
+            prev_det = claimed_by_slot.get(anc.slot)
+            if prev_det is not None and prev_det != matched.detection_index:
+                raise ValueError(
+                    f"Contradictory anchors resolve slot {anc.slot!r} "
+                    f"to multiple detections at frame {frame_index}"
+                )
+            claimed_by_det[matched.detection_index] = anc
+            claimed_by_slot[anc.slot] = matched.detection_index
+            matched_anchors.append((idx_a, anc, matched))
+
         shot_cut = self._prev_ts is not None and (
             t <= self._prev_ts or (t - self._prev_ts) > cfg.shot_cut_max_frame_gap_s
         )
@@ -394,39 +427,6 @@ class SessionTracker:
                 st.gap_broken = True
                 if (t - st.last_time) > max(0.60, 3.0 * cfg.max_observation_gap_s):
                     st.vel_px = (0.0, 0.0)
-
-        # Match explicit anchors before mutating state so resolved contradictions fail atomically.
-        matched_anchors: list[tuple[int, TrackAnchor, TrackCandidate]] = []
-        claimed_by_det: dict[int, TrackAnchor] = {}
-        claimed_by_slot: dict[str, int] = {}
-        for idx_a, anc in enumerate(self._pending_anchors):
-            if idx_a in self._consumed_anchors:
-                continue
-            matches_frame = (
-                anc.frame_index == frame_index
-                if anc.frame_index is not None
-                else abs(anc.timestamp - t) <= 0.15
-            )
-            if not matches_frame:
-                continue
-            matched = _match_anchor_to_candidate(anc, candidates, width, height)
-            if matched is None:
-                continue
-            prev_anc = claimed_by_det.get(matched.detection_index)
-            if prev_anc is not None and prev_anc.slot != anc.slot:
-                raise ValueError(
-                    f"Contradictory anchors resolve slots {prev_anc.slot!r} and {anc.slot!r} "
-                    f"to the same detection {matched.detection_index} at frame {frame_index}"
-                )
-            prev_det = claimed_by_slot.get(anc.slot)
-            if prev_det is not None and prev_det != matched.detection_index:
-                raise ValueError(
-                    f"Contradictory anchors resolve slot {anc.slot!r} "
-                    f"to multiple detections at frame {frame_index}"
-                )
-            claimed_by_det[matched.detection_index] = anc
-            claimed_by_slot[anc.slot] = matched.detection_index
-            matched_anchors.append((idx_a, anc, matched))
 
         anchored_by_slot: dict[str, TrackCandidate] = {}
         for idx_a, anc, matched in matched_anchors:

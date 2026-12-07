@@ -1,8 +1,8 @@
 # MovementCore
 
-> **Status:** `0.1.0` initial vertical slice (`contracts`, `quality`, `geometry`) — remaining subpackages are scaffolded placeholders.
+> **Status:** `0.1.0` — active `contracts`, `quality`, `geometry`, and `tracking` modules (remaining subpackages are scaffolded placeholders).
 
-Open-source, UI-independent movement analysis SDK providing standardised movement data contracts, landmark quality gates, and pure 2D geometry primitives.
+Open-source, UI-independent movement analysis SDK providing standardised movement data contracts, landmark quality gates, pure 2D geometry primitives, and session-scoped persistent identity tracking.
 
 ## Architectural Boundaries
 
@@ -19,6 +19,7 @@ See [docs/architecture.md](docs/architecture.md) and [docs/contracts.md](docs/co
 - **Contracts (`movement_core.contracts`):** `CONTRACT_VERSION`, `PoseOrigin`, `VALID_POSE_ORIGINS`, `normalize_pose_origin`, `Landmark`, `infer_pose_origin`, `tag_pose_origin`, `FrameObservation`, `QualityResult`
 - **Quality (`movement_core.quality`):** `reliable`
 - **Geometry (`movement_core.geometry`):** `pixel`, `wrapped`, `calculate`, `torso_axis_alignment`
+- **Tracking (`movement_core.tracking`):** `CORE_LANDMARKS`, `canonical_xy`, `TrackingConfig`, `TrackCandidate`, `TrackAnchor`, `AssignmentTrace`, `TrackedObservation`, `TrackedFrame`, `TrackingResult`, `SessionTracker`, `track_sequence`, `extract_pose_candidate`, `filter_and_deduplicate_candidates`, `filter_and_deduplicate_poses`
 
 ## Directory Layout
 
@@ -31,7 +32,7 @@ src/movement_core/
   geometry/                  # Active in 0.1.0
   pose/                      # Scaffold placeholder
   calibration/               # Scaffold placeholder
-  tracking/                  # Scaffold placeholder
+  tracking/                  # Active in 0.1.0 (Stage 3 persistent identity)
   temporal/                  # Scaffold placeholder
   metrics/                   # Scaffold placeholder
   events/                    # Scaffold placeholder

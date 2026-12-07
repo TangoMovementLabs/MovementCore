@@ -247,18 +247,54 @@ def test_frame_indexed_and_delayed_anchors_and_conflicting_resolved_targets() ->
     assert cut_empty.identity_break is True
     assert empty_tr.terminated_track_ids == ("t001", "t002")
 
-    # 4) Different anchor modes resolving to the same detection fail with ValueError.
+    # 4) Different anchor modes resolving to the same detection fail atomically (safe retry).
     conflict_tr = SessionTracker(
         "conflict-target",
         anchors=[
-            TrackAnchor(slot="A", timestamp=0.0, frame_index=0, pose_index=0),
-            TrackAnchor(slot="B", timestamp=0.0, frame_index=0, hip_xy=(0.30, 0.62)),
+            TrackAnchor(slot="A", timestamp=0.1, frame_index=1, pose_index=0),
+            TrackAnchor(slot="B", timestamp=0.1, frame_index=1, hip_xy=(0.70, 0.62)),
         ],
     )
+    f0_ok = conflict_tr.process_observation(
+        0, FrameObservation(0.0, 640, 480, [_pose(0.30), _pose(0.70)])
+    )
+    assert f0_ok.slot_map == {"A": "t001", "B": "t002"}
     with pytest.raises(ValueError, match="Contradictory anchors"):
+        # Permuted order puts 0.70 at det-0 so both anchors resolve to det-0.
         conflict_tr.process_observation(
-            0, FrameObservation(0.0, 640, 480, [_pose(0.30), _pose(0.70)])
+            1, FrameObservation(0.1, 640, 480, [_pose(0.70), _pose(0.30)])
         )
+    # Retry at exact same timestamp succeeds with zero false shot_cut or terminated tracks.
+    retry_ok = conflict_tr.process_observation(
+        1, FrameObservation(0.1, 640, 480, [_pose(0.30), _pose(0.70)])
+    )
+    assert retry_ok.shot_cut is False
+    assert retry_ok.slot_map == {"A": "t001", "B": "t002"}
+    assert conflict_tr.terminated_track_ids == ()
+
+    # 5) Failed anchor conflict on a would-be cut frame leaves pre-cut state untouched until retry.
+    cut_retry_tr = SessionTracker(
+        "conflict-cut-target",
+        anchors=[
+            TrackAnchor(slot="A", timestamp=2.5, frame_index=1, pose_index=0),
+            TrackAnchor(slot="B", timestamp=2.5, frame_index=1, hip_xy=(0.70, 0.62)),
+        ],
+    )
+    cut_retry_tr.process_observation(
+        0, FrameObservation(0.0, 640, 480, [_pose(0.30), _pose(0.70)])
+    )
+    with pytest.raises(ValueError, match="Contradictory anchors"):
+        cut_retry_tr.process_observation(
+            1, FrameObservation(2.5, 640, 480, [_pose(0.70), _pose(0.30)])
+        )
+    assert cut_retry_tr.terminated_track_ids == ()
+    cut_ok = cut_retry_tr.process_observation(
+        1, FrameObservation(2.5, 640, 480, [_pose(0.30), _pose(0.70)])
+    )
+    assert cut_ok.shot_cut is True
+    assert cut_ok.identity_break is False
+    assert cut_ok.slot_map == {"A": "t003", "B": "t004"}
+    assert cut_retry_tr.terminated_track_ids == ("t001", "t002")
 
 
 def test_live_session_history_and_scale_window_are_bounded() -> None:
