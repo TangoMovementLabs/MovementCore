@@ -65,6 +65,15 @@ Stage 2 introduces language-neutral JSON Schemas ([`schemas/README.md`](../schem
   - `observation_from_dict/json(..., strict=True)` and `sequence_from_dict/json(..., strict=True)` require string `"schema_version"` (rejecting numeric `1.0` or non-string values) and reject unknown keys; `strict=False` ignores unknown additive fields under `schema_version = "1.0"`, while JSON parsing always rejects non-standard `NaN`/`Infinity` tokens everywhere.
   - `ingest_observation()` and `ingest_sequence()` accept `ObservationEnvelope`/`ObservationSequence`, legacy `FrameObservation`, Python `Mapping`, or strict finite JSON strings with zero vision dependencies.
 
-## 5. Non-Claims
+## 5. Stage 3 Session-Scoped Persistent Identity Tracking (`movement_core.tracking`)
+
+Stage 3 adds `SessionTracker` and `track_sequence` under `movement_core.tracking`:
+
+- **Session isolation & IDs:** Track IDs (`t001`, `t002`, ...) are allocated per `SessionTracker` instance with zero shared global state. Terminated IDs (e.g. after a `shot_cut`) are retained in `terminated_track_ids` and never recycled within the same session.
+- **Safe shot-cut & single-dancer resets:** On frame-gap or scene-jump cuts, active tracks terminate immediately. Unanchored post-cut candidates receive `slot=None` (`status="tentative"`, `method="post_cut_unanchored"`, `visually_verified=False`) and raise `identity_break=True` rather than silently rebinding logical slots `"A"`/`"B"`. Explicit `TrackAnchor` assignments re-establish slots with audit traces.
+- **Ambiguity & gap checks:** Dual-track 1-to-1 matching checks the margin against the best alternative raw pair cost even when only one feasible pair clears `max_innovation_torso_lengths`, flagging `identity_break=True` (`status="ambiguous"`) and suppressing low-margin matches. Single-candidate assignments between two active tracks likewise require `diff >= min_margin_torso_lengths`. Unobserved tracks transition through `"occluded"` (`<= max_observation_gap_s`) and `"lost"` (`> max_observation_gap_s`), then `"reacquired"` on recovery.
+- **Stage 2 envelope compatibility:** `TrackedFrame.to_observation_envelope()` validates against Stage 2 `ObservationEnvelope`, marking `visually_verified=True` only when observed landmarks (`detected` / `crop_detected`) support a `confirmed` / `reacquired` motion track.
+
+## 6. Non-Claims
 
 Outputs from `MovementCore` are experimental/informational geometric signals only and do not constitute clinical, medical, diagnostic, or artistic quality claims.

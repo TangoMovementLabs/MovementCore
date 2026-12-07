@@ -8,6 +8,12 @@ The format is based on Keep a Changelog.
 
 ### Added
 
+- **Stage 3 Persistent Identity Tracking (`movement_core.tracking`):**
+  - Added `SessionTracker`, `track_sequence`, `TrackingConfig`, `TrackCandidate`, `TrackAnchor`, `AssignmentTrace`, `TrackedObservation`, `TrackedFrame`, `TrackingResult`, `canonical_xy`, `extract_pose_candidate`, and `filter_and_deduplicate_poses`.
+  - Enforced session-isolated track ID allocation (no recycling of terminated IDs), safe `shot_cut` resets (`identity_break=True`, no silent A/B rebinding without anchors), raw-swap margin ambiguity checking even when a single feasible pair exists, and validated `TrackedFrame.to_observation_envelope()` export.
+  - Added tracking unit and multi-session concurrency tests (`tests/unit/test_tracking.py`, `tests/unit/test_library_only.py`).
+  - **Rollback note:** Stage 3 tracking lives in additive module `movement_core.tracking`; existing Stage 1/2 contracts remain unaffected.
+
 - **Stage 2 Portable Contracts & Landmark Ingestion (`movement_core.contracts`):**
   - Added versioned `ObservationEnvelope`, `ObservationSequence`, `ObservationSource`, `PersonObservation`, `ContractValidationError`, and millisecond timestamp helpers (`seconds_to_timestamp_ms`, `timestamp_ms_to_seconds`).
   - Added persistent identity lifecycle types (`IdentityState`, `IdentityRecord`, `ExternalTrackIdPolicy`, `ManualAnchor`) and landmark profile / capability descriptors (`CoordinateSystem`, `LANDMARK_PROFILE_COMPAT_19`, `LANDMARK_PROFILE_MEDIAPIPE_33`, `ProviderCapabilities`).
