@@ -28,6 +28,11 @@ dependencies = [
     "numpy>=2.0,<3",
 ]
 
+[project.optional-dependencies]
+mediapipe = [
+    "mediapipe>=0.10.14,<0.11",
+]
+
 [project.urls]
 Homepage = "https://github.com/TangoMovementLabs/MovementCore"
 Repository = "https://github.com/TangoMovementLabs/MovementCore"
@@ -50,6 +55,7 @@ include = [
     "/src",
     "/tests",
     "/docs",
+    "/schemas",
     "/LICENSE",
     "/NOTICE",
     "/README.md",

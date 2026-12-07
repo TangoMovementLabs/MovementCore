@@ -17,16 +17,21 @@ movement_core Public API (movement_core.__init__)
         │
         ├─▶ movement_core.contracts  (stdlib only)
         ├─▶ movement_core.quality    (stdlib + contracts)
-        └─▶ movement_core.geometry   (numpy + contracts + quality)
+        ├─▶ movement_core.geometry   (numpy + contracts + quality)
+        ├─▶ movement_core.tracking   (numpy + contracts + quality)
+        ├─▶ movement_core.metrics    (numpy + contracts + quality + geometry)
+        ├─▶ movement_core.plugins    (metrics; host-supplied extensions)
+        ├─▶ movement_core.vision     (numpy; protocol & value contracts)
+        └─▶ movement_core.pose       (contracts; lazy optional [mediapipe] extra)
 ```
 
 ### Invariants
 
-1. **No reverse imports:** `movement_core` never imports consumer applications, desktop UIs (`PySide6`), configuration schemas, or persistence/archive layers.
-2. **Pure numerical core:** Slice 1 functions are deterministic and side-effect free (no global mutable state, no filesystem I/O, no network calls, no OpenCV or MediaPipe runtime required).
-3. **Acyclic internal graph:** `geometry` may depend on `quality` and `contracts`; `quality` may depend on `contracts`; `contracts` has zero internal dependencies.
+1. **No reverse imports:** `movement_core` never imports consumer applications, desktop UIs (`PySide6`), configuration schemas, or persistence/archive layers. Domain plugins (`MetricPlugin`) live outside Core and register into session-owned `MetricRegistry` instances.
+2. **Base-only pure core:** Base `movement-core` installation depends solely on Python stdlib + `numpy` (zero OpenCV, MediaPipe, PyTorch, or PySide6). `MediaPipePoseProvider` imports `mediapipe` lazily inside `__init__`, raising `MissingOptionalDependencyError` when omitted, and converts BGR frames via pure NumPy without `cv2`.
+3. **Acyclic internal graph:** `plugins` depends on `metrics`; `metrics` depends on `geometry`, `quality`, and `contracts`; `pose` may depend on `contracts`; `tracking` and `geometry` may depend on `quality` and `contracts`; `vision` has zero internal dependencies; `quality` may depend on `contracts`; `contracts` has zero internal dependencies.
 
 ## 3. Active vs Planned Subpackages
 
-- **Active in `0.1.0`:** `contracts`, `quality`, `geometry`.
-- **Scaffold placeholders (`.gitkeep`, not yet implemented):** `pose`, `calibration`, `tracking`, `temporal`, `metrics`, `events`, `episodes`, `pipelines`, `visualisation`, `plugins`.
+- **Active (`v0.1.0` + `Stage 2–4, 8`):** `contracts`, `quality`, `geometry`, `tracking`, `pose`, `vision`, `metrics`, `plugins`.
+- **Scaffold placeholders (`.gitkeep`, not yet implemented):** `calibration`, `temporal`, `events`, `episodes`, `pipelines`, `visualisation`.

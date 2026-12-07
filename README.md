@@ -1,14 +1,14 @@
 # MovementCore
 
-> **Status:** `0.1.0` initial vertical slice (`contracts`, `quality`, `geometry`) — remaining subpackages are scaffolded placeholders.
+> **Status:** `0.1.0` — active `contracts`, `quality`, `geometry`, `tracking`, `pose` (optional `[mediapipe]`), `vision` (protocol contracts), `metrics` (configurable DAG registry), and `plugins` (external domain plugin protocol); remaining subpackages are scaffolded placeholders *(conditional Stages 5–7 remain deferred pending authorised annotated video recordings)*.
 
-Open-source, UI-independent movement analysis SDK providing standardised movement data contracts, landmark quality gates, and pure 2D geometry primitives.
+Open-source, UI-independent movement analysis SDK providing standardised movement data contracts, landmark quality gates, pure 2D geometry primitives, session-scoped persistent identity tracking, configurable metric execution, and optional pose/vision/plugin interfaces.
 
 ## Architectural Boundaries
 
 - Library package boundary only (`movement-core`) — not a deployed network service.
 - Contains no UI code, no product-specific business logic, and no commercial backend responsibilities.
-- Pure-math modules require only Python `>=3.11` and `numpy>=2.0,<3` (zero OpenCV, MediaPipe, PySide6, or Pydantic dependencies in Slice 1).
+- Pure-math and tracking modules require only Python `>=3.11` and `numpy>=2.0,<3` (base installation has zero OpenCV, MediaPipe, PySide6, PyTorch, or Pydantic dependencies; MediaPipe inference is strictly opt-in via `movement-core[mediapipe]`).
 - Builds and passes tests independently without private packages, private documentation, or private credentials.
 - Domain-specific technique interpretation belongs in domain libraries/applications outside Core.
 
@@ -19,6 +19,11 @@ See [docs/architecture.md](docs/architecture.md) and [docs/contracts.md](docs/co
 - **Contracts (`movement_core.contracts`):** `CONTRACT_VERSION`, `PoseOrigin`, `VALID_POSE_ORIGINS`, `normalize_pose_origin`, `Landmark`, `infer_pose_origin`, `tag_pose_origin`, `FrameObservation`, `QualityResult`
 - **Quality (`movement_core.quality`):** `reliable`
 - **Geometry (`movement_core.geometry`):** `pixel`, `wrapped`, `calculate`, `torso_axis_alignment`
+- **Tracking (`movement_core.tracking`):** `CORE_LANDMARKS`, `canonical_xy`, `TrackingConfig`, `TrackCandidate`, `TrackAnchor`, `AssignmentTrace`, `TrackedObservation`, `TrackedFrame`, `TrackingResult`, `SessionTracker`, `track_sequence`, `extract_pose_candidate`, `are_near_duplicate_candidates`, `filter_and_deduplicate_candidates`, `filter_and_deduplicate_poses`
+- **Pose Providers (`movement_core.pose`):** `MEDIAPIPE_COMPAT_19_INDICES`, `MEDIAPIPE_FULL_33_INDICES`, `COMPAT_19_SKELETON_CONNECTIONS`, `MEDIAPIPE_MODEL_MANIFEST`, `SUPPORTED_POSE_PROVIDERS`, `VALID_MODEL_VARIANTS`, `ModelVariant`, `ColorFormat`, `RunningMode`, `Delegate`, `LandmarkProfileName`, `MissingOptionalDependencyError`, `PoseProviderConfig`, `PoseProvider`, `MediaPipePoseProvider`, `create_pose_provider`, `list_pose_providers`, `verify_model_file`
+- **Metrics & Registry (`movement_core.metrics`):** `BUILTIN_METRIC_IDS`, `MetricComputeFn`, `MetricDefinition`, `MetricDependencyCycleError`, `MetricEvaluationContext`, `MetricExecutionConfig`, `MetricExecutionPlan`, `MetricExecutionResult`, `MetricRegistry`, `MetricRegistryError`, `MetricValidityPolicy`, `MetricValue`, `UnknownMetricError`, `create_default_registry`
+- **Plugins (`movement_core.plugins`):** `MetricPlugin`, `apply_metric_plugins`
+- **Vision Interfaces (`movement_core.vision`):** `BoundingBox`, `PersonDetection`, `PersonMask`, `AppearanceDescriptor`, `PersonDetector`, `PersonSegmenter`, `AppearanceExtractor`
 
 ## Directory Layout
 
@@ -29,17 +34,18 @@ src/movement_core/
   contracts/                 # Active in 0.1.0
   quality/                   # Active in 0.1.0
   geometry/                  # Active in 0.1.0
-  pose/                      # Scaffold placeholder
+  pose/                      # Active in 0.1.0 (Stage 4 optional MediaPipe provider)
+  vision/                    # Active in 0.1.0 (Stage 4 detection/segmentation/appearance protocols)
   calibration/               # Scaffold placeholder
-  tracking/                  # Scaffold placeholder
+  tracking/                  # Active in 0.1.0 (Stage 3 persistent identity)
   temporal/                  # Scaffold placeholder
-  metrics/                   # Scaffold placeholder
+  metrics/                   # Active in 0.1.0 (Stage 8 metric registry and DAG execution)
+  plugins/                   # Active in 0.1.0 (Stage 8 MetricPlugin protocol)
   events/                    # Scaffold placeholder
   episodes/                  # Scaffold placeholder
   pipelines/                 # Scaffold placeholder
   visualisation/             # Scaffold placeholder
-  plugins/                   # Scaffold placeholder
-examples/
+examples/                    # Runnable offline metric registry and plugin examples
 benchmarks/
 schemas/
 docs/
