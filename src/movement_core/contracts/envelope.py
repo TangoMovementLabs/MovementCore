@@ -1067,8 +1067,15 @@ def envelope_to_frame_observation(env: ObservationEnvelope) -> FrameObservation:
         else []
     )
     if inferred_indices:
+        inferred_set = set(inferred_indices)
+        first_inferred = min(inferred_set)
+        if inferred_set != set(range(first_inferred, len(valid.persons))):
+            raise ContractValidationError(
+                "Cannot convert sparse inferred_pose_origin_indices to FrameObservation "
+                "without dropping authoritative pose_origin"
+            )
         pose_origins: list[PoseOrigin] = [
-            valid.persons[i].pose_origin for i in range(min(inferred_indices))
+            valid.persons[i].pose_origin for i in range(first_inferred)
         ]
     else:
         pose_origins = [p.pose_origin for p in valid.persons]

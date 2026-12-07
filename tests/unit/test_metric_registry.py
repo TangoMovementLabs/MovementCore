@@ -450,6 +450,76 @@ def test_inferred_mixed_origin_fallback_plan_intermediates_and_torso_pixel_scale
         assert omitted_res.results["head_forward"].pose_origin == "detected"
         assert omitted_res.execution_counts == {"sagittal_posture_bundle": 1, "head_forward": 1}
 
+    # Explicit-first partial prefix (["propagated"] on 2 persons) restores ["propagated"].
+    env_partial = movement_core.frame_observation_to_envelope(
+        FrameObservation(0.0, 640, 480, [_sample_pose(), mixed_prop], pose_origins=["propagated"])
+    )
+    assert env_partial.metadata == {"inferred_pose_origin_indices": [1]}
+    assert movement_core.envelope_to_frame_observation(env_partial).pose_origins == ["propagated"]
+    assert (
+        reg.evaluate_envelope(cfg, env_partial, person_index=0).results["head_forward"].quality.reason
+        == "propagated_pose_excluded_by_policy"
+    )
+    p1_res = reg.evaluate_envelope(cfg, env_partial, person_index=1, params={"side": "left"})
+    assert p1_res.results["head_forward"].quality.valid is True
+    assert p1_res.results["head_forward"].landmark_set_used == (
+        "right_ear",
+        "right_shoulder",
+        "right_hip",
+    )
+
+    # Inferred-first sparse envelope (person 0 inferred, person 1 authoritative "propagated"):
+    # evaluate_envelope preserves both policies, while envelope_to_frame_observation rejects
+    # lossy sparse conversion explicitly instead of silently dropping person 1's pose_origin.
+    env_sparse = movement_core.ObservationEnvelope(
+        schema_version=env_partial.schema_version,
+        session_id=env_partial.session_id,
+        timestamp_ms=env_partial.timestamp_ms,
+        source=env_partial.source,
+        coordinate_system=env_partial.coordinate_system,
+        persons=(
+            movement_core.PersonObservation(
+                landmarks=mixed_prop,
+                detection_id="det-0",
+                identity=env_partial.persons[0].identity,
+                pose_origin="propagated",
+            ),
+            movement_core.PersonObservation(
+                landmarks=_sample_pose(),
+                detection_id="det-1",
+                identity=env_partial.persons[1].identity,
+                pose_origin="propagated",
+            ),
+        ),
+        metadata={"inferred_pose_origin_indices": [0]},
+    )
+    for sparse_candidate in (
+        env_sparse,
+        ingest_observation(movement_core.observation_to_json(env_sparse)),
+    ):
+        sparse_p0 = reg.evaluate_envelope(
+            cfg, sparse_candidate, person_index=0, params={"side": "left"}
+        )
+        assert sparse_p0.results["head_forward"].quality.valid is True
+        assert sparse_p0.results["head_forward"].landmark_set_used == (
+            "right_ear",
+            "right_shoulder",
+            "right_hip",
+        )
+        assert sparse_p0.execution_counts == {"sagittal_posture_bundle": 1, "head_forward": 1}
+
+        sparse_p1 = reg.evaluate_envelope(
+            cfg, sparse_candidate, person_index=1, params={"side": "left"}
+        )
+        assert sparse_p1.results["head_forward"].quality.valid is False
+        assert (
+            sparse_p1.results["head_forward"].quality.reason
+            == "propagated_pose_excluded_by_policy"
+        )
+        assert sparse_p1.execution_counts == {"sagittal_posture_bundle": 0, "head_forward": 0}
+        with pytest.raises(movement_core.ContractValidationError, match="sparse"):
+            movement_core.envelope_to_frame_observation(sparse_candidate)
+
     # 2) MC8-RR-02: Supplied plan with forged required_intermediates is rejected before callbacks run.
     resolved = reg.resolve_plan(["head_forward"])
     forged_meta = MetricExecutionPlan(

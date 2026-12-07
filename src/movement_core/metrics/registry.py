@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from typing import Any, Literal
 
 from movement_core.contracts import (
     VALID_COORDINATE_SYSTEMS,
+    ContractValidationError,
     CoordinateSystem,
     Landmark,
     ObservationEnvelope,
     PoseOrigin,
     QualityResult,
-    envelope_to_frame_observation,
     infer_pose_origin,
     normalize_pose_origin,
+    validate_observation_envelope,
 )
 from movement_core.geometry import pixel
 from movement_core.quality import reliable
@@ -492,22 +494,38 @@ class MetricRegistry:
         allow_propagated: bool | None = None,
     ) -> MetricExecutionResult:
         """Evaluate metrics on one person from a validated Stage 2 ``ObservationEnvelope``."""
-        frame = envelope_to_frame_observation(envelope)
+        valid = validate_observation_envelope(envelope)
+        if valid.coordinate_system == "world_person_local":
+            raise ContractValidationError(
+                "coordinate_system 'world_person_local' cannot be evaluated as image_normalized"
+            )
+        if valid.source.orientation_degrees != 0 or valid.source.mirrored:
+            raise ContractValidationError(
+                "evaluate_envelope requires orientation_degrees=0 and mirrored=False"
+            )
+        if not math.isclose(valid.source.pixel_aspect_ratio, 1.0, rel_tol=0.0, abs_tol=1e-9):
+            raise ContractValidationError("evaluate_envelope requires pixel_aspect_ratio == 1.0")
         if (
             isinstance(person_index, bool)
             or not isinstance(person_index, int)
             or person_index < 0
-            or person_index >= len(frame.poses)
+            or person_index >= len(valid.persons)
         ):
             raise IndexError(
-                f"person_index {person_index} out of range for {len(frame.poses)} persons"
+                f"person_index {person_index} out of range for {len(valid.persons)} persons"
             )
-        world = (
-            frame.world_poses[person_index]
-            if person_index < len(frame.world_poses) and frame.world_poses[person_index]
-            else None
-        )
-        raw_inferred = envelope.metadata.get("inferred_pose_origin_indices")
+        person = valid.persons[person_index]
+        if valid.coordinate_system == "image_pixels":
+            w = float(valid.source.width)
+            h = float(valid.source.height)
+            pose_map = {
+                name: replace(lm, x=lm.x / w, y=lm.y / h)
+                for name, lm in person.landmarks.items()
+            }
+        else:
+            pose_map = dict(person.landmarks)
+        world = dict(person.world_landmarks) if person.world_landmarks is not None else None
+        raw_inferred = valid.metadata.get("inferred_pose_origin_indices")
         inferred_indices = (
             {
                 item
@@ -518,15 +536,13 @@ class MetricRegistry:
             else set()
         )
         explicit_origin: PoseOrigin | None = (
-            None
-            if person_index in inferred_indices
-            else normalize_pose_origin(envelope.persons[person_index].pose_origin)
+            None if person_index in inferred_indices else normalize_pose_origin(person.pose_origin)
         )
         return self.execute(
             plan_or_config,
-            frame.poses[person_index],
-            frame.width,
-            frame.height,
+            pose_map,
+            valid.source.width,
+            valid.source.height,
             facing=facing,
             confidence=confidence,
             pose_origin=explicit_origin,
