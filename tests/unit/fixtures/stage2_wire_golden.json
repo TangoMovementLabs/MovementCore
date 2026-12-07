@@ -1,0 +1,309 @@
+{
+  "metadata": {
+    "schema_version": "1.0",
+    "stage": "MC-002-Stage-2",
+    "synthetic": true,
+    "notes": "Synthetic canonical Stage 2 wire payloads covering missingness, mixed PoseOrigin, world_landmarks, unassigned detections, capabilities, and manual anchors."
+  },
+  "compat19_missing_landmark": {
+    "schema_version": "1.0",
+    "session_id": "solo-practice-001",
+    "timestamp_ms": 1530,
+    "source": {
+      "provider": "mediapipe",
+      "model_version": "pose_landmarker_lite_v1",
+      "landmark_schema": "compat_19",
+      "width": 1280,
+      "height": 720,
+      "model_hash": "59929e1d",
+      "orientation_degrees": 0,
+      "mirrored": false,
+      "pixel_aspect_ratio": 1.0
+    },
+    "coordinate_system": "image_normalized",
+    "persons": [
+      {
+        "track_id": "p01",
+        "detection_id": "det-0",
+        "identity": {
+          "status": "confirmed",
+          "track_namespace": "solo-practice-001",
+          "association_score": 0.96,
+          "association_margin": 0.42,
+          "method": "motion_continuity",
+          "occluded": false,
+          "gap_seconds": 0.0,
+          "reset_reason": null,
+          "algorithm_version": "stage2-fixture-v1",
+          "visually_verified": true
+        },
+        "pose_origin": "detected",
+        "landmarks": {
+          "nose": { "x": 0.52, "y": 0.22, "z": -0.1, "visibility": 0.98, "presence": 0.99, "origin": "detected" },
+          "left_ear": { "x": 0.48, "y": 0.22, "z": -0.04, "visibility": 0.95, "presence": 0.96, "origin": "detected" },
+          "left_shoulder": { "x": 0.48, "y": 0.34, "z": -0.05, "visibility": 0.99, "presence": 0.99, "origin": "detected" },
+          "right_shoulder": { "x": 0.52, "y": 0.34, "z": 0.05, "visibility": 0.91, "presence": 0.93, "origin": "detected" },
+          "left_hip": { "x": 0.48, "y": 0.62, "z": -0.02, "visibility": 0.98, "presence": 0.98, "origin": "detected" },
+          "right_hip": { "x": 0.52, "y": 0.62, "z": 0.02, "visibility": 0.9, "presence": 0.92, "origin": "detected" }
+        },
+        "world_landmarks": null
+      }
+    ],
+    "unassigned_detections": [],
+    "calibration_ref": "cal-001",
+    "metadata": { "fps": 30.0, "synthetic": true }
+  },
+  "mediapipe33_two_person": {
+    "schema_version": "1.0",
+    "session_id": "couple-giro-001",
+    "timestamp_ms": 2040,
+    "source": {
+      "provider": "mediapipe",
+      "model_version": "pose_landmarker_lite_v1",
+      "landmark_schema": "mediapipe_pose_33",
+      "width": 1920,
+      "height": 1080,
+      "model_hash": "59929e1d",
+      "orientation_degrees": 0,
+      "mirrored": false,
+      "pixel_aspect_ratio": 1.0
+    },
+    "coordinate_system": "image_normalized",
+    "persons": [
+      {
+        "track_id": "p01",
+        "detection_id": "det-0",
+        "identity": {
+          "status": "reacquired",
+          "track_namespace": "couple-giro-001",
+          "association_score": 0.89,
+          "association_margin": 0.31,
+          "method": "motion_and_appearance",
+          "occluded": false,
+          "gap_seconds": 0.24,
+          "reset_reason": null,
+          "algorithm_version": "stage2-fixture-v1",
+          "visually_verified": true
+        },
+        "pose_origin": "crop_detected",
+        "landmarks": {
+          "nose": { "x": 0.42, "y": 0.24, "z": -0.11, "visibility": 0.96, "presence": 0.97, "origin": "crop_detected" },
+          "left_ear": { "x": 0.39, "y": 0.24, "z": -0.05, "visibility": 0.92, "presence": 0.94, "origin": "crop_detected" },
+          "left_shoulder": { "x": 0.38, "y": 0.36, "z": -0.06, "visibility": 0.97, "presence": 0.98, "origin": "crop_detected" },
+          "right_shoulder": { "x": 0.44, "y": 0.36, "z": 0.04, "visibility": 0.93, "presence": 0.95, "origin": "crop_detected" },
+          "left_hip": { "x": 0.39, "y": 0.64, "z": -0.02, "visibility": 0.95, "presence": 0.96, "origin": "crop_detected" },
+          "right_hip": { "x": 0.43, "y": 0.64, "z": 0.02, "visibility": 0.91, "presence": 0.93, "origin": "crop_detected" },
+          "left_heel": { "x": 0.38, "y": 0.94, "z": 0.01, "visibility": 0.88, "presence": 0.9, "origin": "crop_detected" }
+        },
+        "world_landmarks": {
+          "left_hip": { "x": -0.09, "y": 0.01, "z": 0.02, "visibility": 0.95, "presence": 0.96, "origin": "crop_detected" },
+          "right_hip": { "x": 0.09, "y": -0.01, "z": -0.02, "visibility": 0.91, "presence": 0.93, "origin": "crop_detected" }
+        }
+      },
+      {
+        "track_id": "p02",
+        "detection_id": "det-1",
+        "identity": {
+          "status": "occluded",
+          "track_namespace": "couple-giro-001",
+          "association_score": 0.72,
+          "association_margin": 0.21,
+          "method": "motion_prediction",
+          "occluded": true,
+          "gap_seconds": 0.08,
+          "reset_reason": null,
+          "algorithm_version": "stage2-fixture-v1",
+          "visually_verified": false
+        },
+        "pose_origin": "propagated",
+        "landmarks": {
+          "left_shoulder": { "x": 0.56, "y": 0.35, "z": -0.04, "visibility": 0.8, "presence": 0.82, "origin": "propagated" },
+          "right_shoulder": { "x": 0.62, "y": 0.35, "z": 0.04, "visibility": 0.78, "presence": 0.8, "origin": "propagated" },
+          "left_hip": { "x": 0.57, "y": 0.63, "z": -0.02, "visibility": 0.82, "presence": 0.84, "origin": "propagated" },
+          "right_hip": { "x": 0.61, "y": 0.63, "z": 0.02, "visibility": 0.79, "presence": 0.81, "origin": "propagated" }
+        },
+        "world_landmarks": null
+      }
+    ],
+    "unassigned_detections": [
+      {
+        "track_id": null,
+        "detection_id": "bystander-2",
+        "identity": {
+          "status": "tentative",
+          "track_namespace": "couple-giro-001",
+          "association_score": null,
+          "association_margin": null,
+          "method": "unmatched_detection",
+          "occluded": false,
+          "gap_seconds": null,
+          "reset_reason": null,
+          "algorithm_version": null,
+          "visually_verified": false
+        },
+        "pose_origin": "display_interpolated",
+        "landmarks": {
+          "nose": { "x": 0.92, "y": 0.3, "z": null, "visibility": 0.45, "presence": 0.5, "origin": "display_interpolated" }
+        },
+        "world_landmarks": null
+      }
+    ],
+    "calibration_ref": null,
+    "metadata": { "scene": "crossing" }
+  },
+  "ordered_sequence": {
+    "schema_version": "1.0",
+    "session_id": "couple-giro-001",
+    "source": {
+      "provider": "mediapipe",
+      "model_version": "pose_landmarker_lite_v1",
+      "landmark_schema": "mediapipe_pose_33",
+      "width": 1920,
+      "height": 1080,
+      "model_hash": "59929e1d",
+      "orientation_degrees": 0,
+      "mirrored": false,
+      "pixel_aspect_ratio": 1.0
+    },
+    "tracking_policy": "validate_and_preserve",
+    "capabilities": {
+      "provider": "mediapipe",
+      "model_version": "pose_landmarker_lite_v1",
+      "landmark_schema": "mediapipe_pose_33",
+      "supported_landmarks": [
+        "nose",
+        "left_ear",
+        "right_ear",
+        "left_shoulder",
+        "right_shoulder",
+        "left_elbow",
+        "right_elbow",
+        "left_wrist",
+        "right_wrist",
+        "left_hip",
+        "right_hip",
+        "left_knee",
+        "right_knee",
+        "left_ankle",
+        "right_ankle",
+        "left_heel",
+        "right_heel",
+        "left_foot_index",
+        "right_foot_index"
+      ],
+      "coordinate_systems": ["image_normalized", "world_person_local"],
+      "supports_world_landmarks": true,
+      "supports_multi_person": true
+    },
+    "anchors": [
+      {
+        "timestamp_ms": 2000,
+        "track_id": "p01",
+        "label": "A",
+        "anchor_id": "anc-1",
+        "source": "user"
+      },
+      {
+        "timestamp_ms": 2000,
+        "track_id": "p02",
+        "label": "B",
+        "anchor_id": "anc-2",
+        "source": "user"
+      }
+    ],
+    "observations": [
+      {
+        "schema_version": "1.0",
+        "session_id": "couple-giro-001",
+        "timestamp_ms": 2000,
+        "source": {
+          "provider": "mediapipe",
+          "model_version": "pose_landmarker_lite_v1",
+          "landmark_schema": "mediapipe_pose_33",
+          "width": 1920,
+          "height": 1080,
+          "model_hash": "59929e1d",
+          "orientation_degrees": 0,
+          "mirrored": false,
+          "pixel_aspect_ratio": 1.0
+        },
+        "coordinate_system": "image_normalized",
+        "persons": [
+          {
+            "track_id": "p01",
+            "detection_id": "det-0",
+            "identity": {
+              "status": "confirmed",
+              "track_namespace": "couple-giro-001",
+              "association_score": 0.94,
+              "association_margin": 0.38,
+              "method": "manual_anchor",
+              "occluded": false,
+              "gap_seconds": 0.0,
+              "reset_reason": null,
+              "algorithm_version": "stage2-fixture-v1",
+              "visually_verified": false
+            },
+            "pose_origin": "detected",
+            "landmarks": {
+              "left_shoulder": { "x": 0.36, "y": 0.36, "z": -0.05, "visibility": 0.99, "presence": 0.99, "origin": "detected" },
+              "right_shoulder": { "x": 0.42, "y": 0.36, "z": 0.05, "visibility": 0.95, "presence": 0.96, "origin": "detected" },
+              "left_hip": { "x": 0.37, "y": 0.64, "z": -0.02, "visibility": 0.98, "presence": 0.98, "origin": "detected" },
+              "right_hip": { "x": 0.41, "y": 0.64, "z": 0.02, "visibility": 0.94, "presence": 0.95, "origin": "detected" }
+            },
+            "world_landmarks": null
+          }
+        ],
+        "unassigned_detections": [],
+        "calibration_ref": null,
+        "metadata": {}
+      },
+      {
+        "schema_version": "1.0",
+        "session_id": "couple-giro-001",
+        "timestamp_ms": 2040,
+        "source": {
+          "provider": "mediapipe",
+          "model_version": "pose_landmarker_lite_v1",
+          "landmark_schema": "mediapipe_pose_33",
+          "width": 1920,
+          "height": 1080,
+          "model_hash": "59929e1d",
+          "orientation_degrees": 0,
+          "mirrored": false,
+          "pixel_aspect_ratio": 1.0
+        },
+        "coordinate_system": "image_normalized",
+        "persons": [
+          {
+            "track_id": "p01",
+            "detection_id": "det-0",
+            "identity": {
+              "status": "reacquired",
+              "track_namespace": "couple-giro-001",
+              "association_score": 0.89,
+              "association_margin": 0.31,
+              "method": "motion_and_appearance",
+              "occluded": false,
+              "gap_seconds": 0.24,
+              "reset_reason": null,
+              "algorithm_version": "stage2-fixture-v1",
+              "visually_verified": true
+            },
+            "pose_origin": "crop_detected",
+            "landmarks": {
+              "left_shoulder": { "x": 0.38, "y": 0.36, "z": -0.06, "visibility": 0.97, "presence": 0.98, "origin": "crop_detected" },
+              "right_shoulder": { "x": 0.44, "y": 0.36, "z": 0.04, "visibility": 0.93, "presence": 0.95, "origin": "crop_detected" },
+              "left_hip": { "x": 0.39, "y": 0.64, "z": -0.02, "visibility": 0.95, "presence": 0.96, "origin": "crop_detected" },
+              "right_hip": { "x": 0.43, "y": 0.64, "z": 0.02, "visibility": 0.91, "presence": 0.93, "origin": "crop_detected" }
+            },
+            "world_landmarks": null
+          }
+        ],
+        "unassigned_detections": [],
+        "calibration_ref": null,
+        "metadata": {}
+      }
+    ]
+  }
+}

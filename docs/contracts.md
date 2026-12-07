@@ -42,6 +42,29 @@
   - Estimated: `"propagated"`, `"display_interpolated"`
   - `infer_pose_origin()` resolves pose-level provenance with priority `propagated > crop_detected > detected > display_interpolated` (falling back to `"detected"` when empty/absent).
 
-## 4. Non-Claims
+## 4. Stage 2 Portable Observation Wire Contracts & Ingestion
+
+Stage 2 introduces language-neutral JSON Schemas ([`schemas/README.md`](../schemas/README.md)) and base-only Python ingestion adapters in `movement_core.contracts`:
+
+- **Schemas:** [`observation_envelope.v1.schema.json`](../schemas/observation_envelope.v1.schema.json) and [`observation_sequence.v1.schema.json`](../schemas/observation_sequence.v1.schema.json) (`ENVELOPE_SCHEMA_VERSION = "1.0"`).
+- **Timestamps:** `ObservationEnvelope.timestamp_ms` uses non-negative integer milliseconds (`seconds_to_timestamp_ms()`, `timestamp_ms_to_seconds()`), and `ObservationSequence` requires monotonically non-decreasing `timestamp_ms` and matching `session_id` across frames.
+- **Coordinate Systems (`CoordinateSystem`):**
+  - `"image_normalized"`: normalized image coordinates with top-left origin (`+x` right, `+y` down); coordinates slightly outside `[0.0, 1.0]` are accepted on wire if finite and gated later by `reliable()`. `envelope_to_frame_observation()` passes through upright (`orientation_degrees=0`), unmirrored (`mirrored=False`), square-pixel (`pixel_aspect_ratio=1.0`) `"image_normalized"` poses directly.
+  - `"image_pixels"`: unnormalized pixel coordinates scoped to `source.width` x `source.height` and `pixel_aspect_ratio`. `envelope_to_frame_observation()` converts upright (`orientation_degrees=0`), unmirrored (`mirrored=False`), square-pixel (`pixel_aspect_ratio=1.0`) `"image_pixels"` poses into normalized `[0, 1]` coordinates by dividing by `(width, height)`.
+  - `"world_person_local"`: person-relative metric coordinates; **each person has a separate local origin — never subtract coordinates from different persons' `world_landmarks` to compute inter-person distance.** `envelope_to_frame_observation()` explicitly rejects `"world_person_local"`, non-zero `orientation_degrees`, `mirrored=True`, and non-unit `pixel_aspect_ratio` on all image conversions.
+- **Profiles & Capabilities (`ProviderCapabilities`):**
+  - `LANDMARK_PROFILE_COMPAT_19` (19-point legacy profile) and `LANDMARK_PROFILE_MEDIAPIPE_33` (33-point BlazePose superset).
+  - Callers check `capabilities.supports_landmarks(required)` before requesting metrics needing omitted keypoints (e.g. heel metrics on a COCO-17 producer).
+- **Persistent Identity & Anchors (`IdentityRecord`, `ManualAnchor`):**
+  - `IdentityState`: `"legacy_unknown"`, `"tentative"`, `"confirmed"`, `"occluded"`, `"ambiguous"`, `"lost"`, `"reacquired"`, `"terminated"`.
+  - `association_score` is a heuristic matching score unless calibrated, never a calibrated probability.
+  - Per-frame non-null `track_id` values must be unique across `persons` and require a non-empty `identity.track_namespace`; `unassigned_detections` must carry `track_id=None`.
+  - `visually_verified=True` requires non-null `track_id`, `status in {"confirmed", "reacquired"}`, `occluded=False`, `pose_origin in {"detected", "crop_detected"}`, at least one landmark with `origin in {"detected", "crop_detected"}`, `method in VISUAL_EVIDENCE_METHODS`, and non-null `algorithm_version` and `association_score`; unverified, unassigned, or wholly propagated/interpolated poses must set `visually_verified=False`. `frame_observation_to_envelope()` marks legacy frames `status="legacy_unknown"` and `visually_verified=False`.
+  - Contradictory `ManualAnchor` entries at the same `timestamp_ms` are rejected.
+- **Unknown-Field Policy & Offline Base Ingestion:**
+  - `observation_from_dict/json(..., strict=True)` and `sequence_from_dict/json(..., strict=True)` require string `"schema_version"` (rejecting numeric `1.0` or non-string values) and reject unknown keys; `strict=False` ignores unknown additive fields under `schema_version = "1.0"`, while JSON parsing always rejects non-standard `NaN`/`Infinity` tokens everywhere.
+  - `ingest_observation()` and `ingest_sequence()` accept `ObservationEnvelope`/`ObservationSequence`, legacy `FrameObservation`, Python `Mapping`, or strict finite JSON strings with zero vision dependencies.
+
+## 5. Non-Claims
 
 Outputs from `MovementCore` are experimental/informational geometric signals only and do not constitute clinical, medical, diagnostic, or artistic quality claims.

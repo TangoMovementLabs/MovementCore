@@ -6,6 +6,16 @@ The format is based on Keep a Changelog.
 
 ## [Unreleased]
 
+### Added
+
+- **Stage 2 Portable Contracts & Landmark Ingestion (`movement_core.contracts`):**
+  - Added versioned `ObservationEnvelope`, `ObservationSequence`, `ObservationSource`, `PersonObservation`, `ContractValidationError`, and millisecond timestamp helpers (`seconds_to_timestamp_ms`, `timestamp_ms_to_seconds`).
+  - Added persistent identity lifecycle types (`IdentityState`, `IdentityRecord`, `ExternalTrackIdPolicy`, `ManualAnchor`) and landmark profile / capability descriptors (`CoordinateSystem`, `LANDMARK_PROFILE_COMPAT_19`, `LANDMARK_PROFILE_MEDIAPIPE_33`, `ProviderCapabilities`).
+  - Added JSON/dict serializers and legacy/base-only ingestion adapters (`frame_observation_to_envelope`, `envelope_to_frame_observation`, `ingest_observation`, `ingest_sequence`) preserving full compatibility with `v0.1.0` contracts.
+  - Added Draft 2020-12 JSON Schemas under `schemas/` (`observation_envelope.v1.schema.json`, `observation_sequence.v1.schema.json`, `schemas/README.md`) and shipped `/schemas` in source distributions.
+  - Added golden wire fixtures (`tests/unit/fixtures/stage2_wire_golden.json`), strict validation/round-trip tests (`tests/unit/test_wire_contracts.py`), and library-only concurrent host-isolation tests (`tests/unit/test_library_only.py`).
+  - **Rollback note:** Stage 2 additions are purely additive; callers on `FrameObservation`/`v0.1.0` contracts remain unaffected and Stage 2 can be reverted cleanly at the PR commit boundary.
+
 ## [0.1.0] - 2026-11-30
 
 ### Added

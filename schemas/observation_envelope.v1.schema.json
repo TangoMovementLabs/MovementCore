@@ -1,0 +1,152 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://tangomovementlabs.org/schemas/movement_core/observation_envelope.v1.schema.json",
+  "title": "MovementCore ObservationEnvelope v1.0",
+  "description": "Portable, provider-independent frame observation envelope with explicit coordinate system, epistemic provenance, and persistent identity status.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "session_id",
+    "timestamp_ms",
+    "source"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "session_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "timestamp_ms": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "source": {
+      "$ref": "#/$defs/ObservationSource"
+    },
+    "coordinate_system": {
+      "$ref": "#/$defs/CoordinateSystem"
+    },
+    "persons": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/PersonObservation"
+      }
+    },
+    "unassigned_detections": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/UnassignedDetection"
+      }
+    },
+    "calibration_ref": {
+      "type": ["string", "null"],
+      "minLength": 1
+    },
+    "metadata": {
+      "type": "object"
+    }
+  },
+  "$defs": {
+    "CoordinateSystem": {
+      "type": "string",
+      "enum": ["image_normalized", "image_pixels", "world_person_local"]
+    },
+    "PoseOrigin": {
+      "type": "string",
+      "enum": ["detected", "crop_detected", "propagated", "display_interpolated"]
+    },
+    "IdentityState": {
+      "type": "string",
+      "enum": [
+        "legacy_unknown",
+        "tentative",
+        "confirmed",
+        "occluded",
+        "ambiguous",
+        "lost",
+        "reacquired",
+        "terminated"
+      ]
+    },
+    "ObservationSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "model_version", "landmark_schema", "width", "height"],
+      "properties": {
+        "provider": { "type": "string", "minLength": 1 },
+        "model_version": { "type": "string", "minLength": 1 },
+        "landmark_schema": { "type": "string", "minLength": 1 },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "model_hash": { "type": ["string", "null"], "minLength": 1 },
+        "orientation_degrees": { "type": "integer", "enum": [0, 90, 180, 270] },
+        "mirrored": { "type": "boolean" },
+        "pixel_aspect_ratio": { "type": "number", "exclusiveMinimum": 0 }
+      }
+    },
+    "Landmark": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["x", "y"],
+      "properties": {
+        "x": { "type": "number" },
+        "y": { "type": "number" },
+        "z": { "type": ["number", "null"] },
+        "visibility": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "presence": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "origin": { "$ref": "#/$defs/PoseOrigin" }
+      }
+    },
+    "IdentityRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "status": { "$ref": "#/$defs/IdentityState" },
+        "track_namespace": { "type": ["string", "null"], "minLength": 1 },
+        "association_score": { "type": ["number", "null"] },
+        "association_margin": { "type": ["number", "null"] },
+        "method": { "type": "string", "minLength": 1 },
+        "occluded": { "type": "boolean" },
+        "gap_seconds": { "type": ["number", "null"], "minimum": 0 },
+        "reset_reason": { "type": ["string", "null"], "minLength": 1 },
+        "algorithm_version": { "type": ["string", "null"], "minLength": 1 },
+        "visually_verified": { "type": "boolean" }
+      }
+    },
+    "LandmarkMap": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/$defs/Landmark" }
+    },
+    "PersonObservation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["landmarks"],
+      "properties": {
+        "track_id": { "type": ["string", "null"], "minLength": 1 },
+        "detection_id": { "type": ["string", "null"], "minLength": 1 },
+        "identity": { "$ref": "#/$defs/IdentityRecord" },
+        "pose_origin": { "$ref": "#/$defs/PoseOrigin" },
+        "landmarks": { "$ref": "#/$defs/LandmarkMap" },
+        "world_landmarks": {
+          "oneOf": [
+            { "type": "null" },
+            { "$ref": "#/$defs/LandmarkMap" }
+          ]
+        }
+      }
+    },
+    "UnassignedDetection": {
+      "allOf": [
+        { "$ref": "#/$defs/PersonObservation" },
+        {
+          "properties": {
+            "track_id": { "type": "null" }
+          }
+        }
+      ]
+    }
+  }
+}
