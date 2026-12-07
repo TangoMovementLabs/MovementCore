@@ -123,7 +123,12 @@ def smooth_series_batch(
     max_gap_seconds: float = 0.5,
     angular: bool = False,
 ) -> list[float | None]:
-    """Zero-phase forward-backward smoothing per contiguous segment (offline batch semantics)."""
+    """Bidirectional (forward-then-backward) exponential smoothing per contiguous segment.
+
+    This offline acausal filter uses future samples inside each valid segment and is distinct
+    from causal live filtering; finite-segment endpoints and irregular sample spacing can still
+    introduce directional asymmetry.
+    """
     fsmooth, fmax_gap = _validate_series(
         samples, smoothing_seconds=smoothing_seconds, max_gap_seconds=max_gap_seconds
     )
@@ -293,7 +298,22 @@ class TemporalEvaluator:
 
         if self._bounds is not None:
             lower, upper = self._bounds
-            delta = self._smoothed - min(upper, max(lower, self._smoothed))
+            if self._angular:
+                span = upper - lower
+                if span >= 360.0 - 1e-12:
+                    delta = 0.0
+                else:
+                    mid = 0.5 * (lower + upper)
+                    half_span = 0.5 * span
+                    rel = wrapped(self._smoothed - mid)
+                    if abs(rel) <= half_span:
+                        delta = 0.0
+                    elif rel > 0.0:
+                        delta = rel - half_span
+                    else:
+                        delta = rel + half_span
+            else:
+                delta = self._smoothed - min(upper, max(lower, self._smoothed))
             magnitude = abs(delta)
             entry, clearing = 0.0, magnitude == 0.0
             hysteresis_enabled = True

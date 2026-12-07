@@ -187,7 +187,6 @@ class SessionTracker:
         self.session_id = session_id
         self.config = config or TrackingConfig()
         self._pending_anchors = _validate_anchors(list(anchors))
-        self._consumed_anchors: set[int] = set()
 
         self._next_track_seq = 1
         self._active_tracks: dict[str, _TrackState] = {}
@@ -203,12 +202,18 @@ class SessionTracker:
         self._traces: deque[AssignmentTrace] = deque(maxlen=hist_cap)
 
     def add_anchors(self, anchors: Iterable[TrackAnchor]) -> None:
-        """Append and validate new manual anchors without shifting consumed anchor indices."""
+        """Append, validate, and cap pending manual anchors for upcoming frames."""
         incoming = list(anchors)
         if not incoming:
             return
-        _validate_anchors([*self._pending_anchors, *incoming])
-        self._pending_anchors.extend(_validate_anchors(incoming))
+        cap = (
+            max(64, self.config.max_history_frames)
+            if self.config.max_history_frames is not None
+            else None
+        )
+        if cap is not None and len(self._pending_anchors) + len(incoming) > cap:
+            raise ValueError(f"Pending anchors exceed configured cap ({cap})")
+        self._pending_anchors = _validate_anchors([*self._pending_anchors, *incoming])
 
     @property
     def terminated_track_ids(self) -> tuple[str, ...]:
@@ -351,8 +356,6 @@ class SessionTracker:
         claimed_by_det: dict[int, TrackAnchor] = {}
         claimed_by_slot: dict[str, int] = {}
         for idx_a, anc in enumerate(self._pending_anchors):
-            if idx_a in self._consumed_anchors:
-                continue
             matches_frame = (
                 anc.frame_index == frame_index
                 if anc.frame_index is not None
@@ -379,6 +382,7 @@ class SessionTracker:
             claimed_by_slot[anc.slot] = matched.detection_index
             matched_anchors.append((idx_a, anc, matched))
 
+        was_ts_reset = self._prev_ts is not None and t <= self._prev_ts
         shot_cut = self._prev_ts is not None and (
             t <= self._prev_ts or (t - self._prev_ts) > cfg.shot_cut_max_frame_gap_s
         )
@@ -437,10 +441,22 @@ class SessionTracker:
                     st.vel_px = (0.0, 0.0)
 
         anchored_by_slot: dict[str, TrackCandidate] = {}
+        consumed_idx: set[int] = set()
         for idx_a, anc, matched in matched_anchors:
-            self._consumed_anchors.add(idx_a)
+            consumed_idx.add(idx_a)
             if anc.slot not in anchored_by_slot:
                 anchored_by_slot[anc.slot] = matched
+        self._pending_anchors = [
+            anc
+            for idx_a, anc in enumerate(self._pending_anchors)
+            if idx_a not in consumed_idx
+            and not (anc.frame_index is not None and anc.frame_index < frame_index)
+            and not (
+                not was_ts_reset
+                and anc.frame_index is None
+                and anc.timestamp < t - 0.15
+            )
+        ]
 
         used_indices: set[int] = set()
         tracks_out: list[TrackedObservation] = []

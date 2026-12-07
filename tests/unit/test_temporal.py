@@ -126,3 +126,30 @@ def test_temporal_evaluator_hysteresis_gaps_bounds_and_reset() -> None:
     assert outside.state == "DEVIATION" and outside.delta > 2.5
     bounded.close("session_ended")
     assert bounded.events[-1].end_reason == "session_ended"
+
+    # F-04: Angular bounds compare circularly across +/-180 deg seam.
+    ang_full = TemporalEvaluator(
+        "torso_axis_tilt",
+        config=TemporalConfig(smoothing_seconds=0.05, entry_duration_seconds=0.0),
+        bounds=(-180.0, 180.0),
+        angular=True,
+    )
+    assert ang_full.update(0.0, 179.0).state == "WITHIN_REFERENCE"
+    cross_neg = ang_full.update(0.2, -179.0)
+    assert cross_neg.delta == 0.0
+    assert cross_neg.state == "WITHIN_REFERENCE"
+
+    ang_seam = TemporalEvaluator(
+        "torso_axis_tilt",
+        config=TemporalConfig(smoothing_seconds=0.01, entry_duration_seconds=0.0),
+        bounds=(170.0, 190.0),
+        angular=True,
+    )
+    assert ang_seam.update(0.0, -175.0).delta == 0.0
+    assert ang_seam.update(0.2, -165.0).delta == pytest.approx(5.0, abs=0.05)
+
+    # F-05: TemporalConfig requires positive bounded max_events (rejects None / 0 / bool).
+    with pytest.raises(ValueError, match="max_events"):
+        TemporalConfig(max_events=None)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_events"):
+        TemporalConfig(max_events=0)

@@ -310,3 +310,12 @@ def test_live_session_history_and_scale_window_are_bounded() -> None:
     assert len(res.traces) == 6
     for st in tr._active_tracks.values():
         assert len(st.scale_history) <= 4
+
+    # F-08: Consumed and obsolete runtime anchors are pruned rather than retained indefinitely.
+    pruned_tr = SessionTracker("pruned-anchors")
+    for idx in range(15):
+        pruned_tr.add_anchors([TrackAnchor(slot="A", timestamp=idx * 0.1, frame_index=idx, pose_index=0)])
+        pruned_tr.process_observation(
+            idx, FrameObservation(idx * 0.1, 640, 480, [_pose(0.25), _pose(0.75)])
+        )
+    assert pruned_tr._pending_anchors == []

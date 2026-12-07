@@ -43,7 +43,7 @@ class TemporalConfig:
     max_gap_seconds: float = 0.5
     entry_duration_seconds: float = 0.7
     clear_duration_seconds: float = 0.5
-    max_events: int | None = 1000
+    max_events: int = 1000
 
     def __post_init__(self) -> None:
         smoothing = _require_finite_float(
@@ -64,12 +64,12 @@ class TemporalConfig:
             raise ValueError("TemporalConfig.entry_duration_seconds must be >= 0")
         if clear_dur < 0.0:
             raise ValueError("TemporalConfig.clear_duration_seconds must be >= 0")
-        if self.max_events is not None and (
+        if (
             isinstance(self.max_events, bool)
             or not isinstance(self.max_events, int)
             or self.max_events < 1
         ):
-            raise ValueError("TemporalConfig.max_events must be an int >= 1 or None")
+            raise ValueError("TemporalConfig.max_events must be an int >= 1")
 
 
 @dataclass(frozen=True)

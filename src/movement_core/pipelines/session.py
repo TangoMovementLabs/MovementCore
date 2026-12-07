@@ -12,6 +12,7 @@ from typing import Any, Self
 from movement_core.contracts import (
     ContractValidationError,
     FrameObservation,
+    IdentityRecord,
     Landmark,
     ObservationEnvelope,
     PoseOrigin,
@@ -25,7 +26,9 @@ from movement_core.tracking import SessionTracker, TrackAnchor
 
 from .models import FrameAnalysisResult, PipelineConfig, TrackAnalysisResult
 
-_EvalKey = tuple[str, str | int]
+# Namespace-isolated evaluator key: (source_kind, track_namespace, track_id_or_slot_idx)
+_EvalKey = tuple[str, str, str | int]
+_TrackKey = tuple[str, str, str]
 
 
 def _normalize_landmarks(
@@ -81,8 +84,10 @@ class AnalysisSession:
         )
 
         self._history: deque[FrameAnalysisResult] = deque(maxlen=self._config.max_history)
+        archive_cap = max(self._config.max_history * 4, 1000)
+        self._archived_events: deque[tuple[_EvalKey, TemporalEvent]] = deque(maxlen=archive_cap)
         self._evaluators: OrderedDict[_EvalKey, dict[str, TemporalEvaluator]] = OrderedDict()
-        self._active_real_track_ids: set[str] = set()
+        self._active_track_keys: set[_TrackKey] = set()
         self._frame_index = 0
         self._last_timestamp: float | None = None
         self._cancelled = False
@@ -113,18 +118,31 @@ class AnalysisSession:
         """Bounded recent frame results recorded in this session."""
         return tuple(self._history)
 
-    def events(self, track_id: str | None = None) -> tuple[TemporalEvent, ...]:
-        """Return recorded temporal events for one track or across all tracks in session."""
+    def events(
+        self,
+        track_id: str | None = None,
+        *,
+        track_namespace: str | None = None,
+    ) -> tuple[TemporalEvent, ...]:
+        """Return recorded temporal events optionally filtered by ``track_id`` and namespace."""
         out: list[TemporalEvent] = []
-        for (kind, key), eval_map in self._evaluators.items():
-            if track_id is not None and (kind != "track" or key != track_id):
+        for (kind, ns, key_val), ev in self._archived_events:
+            if track_id is not None and (kind not in ("ext", "tracker") or key_val != track_id):
+                continue
+            if track_namespace is not None and ns != track_namespace:
+                continue
+            out.append(ev)
+        for (kind, ns, key_val), eval_map in self._evaluators.items():
+            if track_id is not None and (kind not in ("ext", "tracker") or key_val != track_id):
+                continue
+            if track_namespace is not None and ns != track_namespace:
                 continue
             for evaluator in eval_map.values():
                 out.extend(evaluator.events)
         return tuple(out)
 
     def cancel(self) -> None:
-        """Mark the session cancelled so queued or subsequent calls stop early."""
+        """Mark the session cancelled so subsequent checkpoints stop before pulling more inputs."""
         self._cancelled = True
 
     def reset(self) -> None:
@@ -132,8 +150,9 @@ class AnalysisSession:
         if self._closed:
             raise RuntimeError("Cannot reset a closed AnalysisSession")
         self._history.clear()
+        self._archived_events.clear()
         self._evaluators.clear()
-        self._active_real_track_ids.clear()
+        self._active_track_keys.clear()
         self._frame_index = 0
         self._last_timestamp = None
         self._cancelled = False
@@ -181,9 +200,11 @@ class AnalysisSession:
             )
         self._evaluators[key] = eval_map
         while len(self._evaluators) > self._config.max_track_evaluators:
-            _, evicted = self._evaluators.popitem(last=False)
+            ev_key, evicted = self._evaluators.popitem(last=False)
             for ev in evicted.values():
                 ev.close("evicted", reset_filter=True)
+                for recorded in ev.events:
+                    self._archived_events.append((ev_key, recorded))
         return eval_map
 
     def process_observation(
@@ -193,7 +214,7 @@ class AnalysisSession:
         anchors: Iterable[TrackAnchor] = (),
         params: Mapping[str, Any] | None = None,
     ) -> FrameAnalysisResult:
-        """Process one canonical or legacy frame observation through tracking, metrics, and temporal state."""
+        """Process one canonical or legacy frame through tracking, metrics, and temporal state."""
         if self._closed:
             raise RuntimeError("AnalysisSession is closed")
         valid = ingest_observation(observation, session_id=self._config.session_id)
@@ -227,19 +248,16 @@ class AnalysisSession:
         inferred_indices = _extract_inferred_indices(valid)
         norm_poses = [_normalize_landmarks(person.landmarks, valid) for person in valid.persons]
         merged_params = dict(params) if params is not None else {}
+        policy = self._config.tracking_policy
 
-        use_tracker = self._tracker is not None and (
-            self._config.tracking_policy == "ignore_and_retrack"
-            or any(person.track_id is None for person in valid.persons)
-        )
-
-        # Build aligned items: (eval_key, track_id, slot, identity, pose, world, origin, explicit_origin)
+        # Aligned items: (orig_idx, eval_key, track_id, slot, identity, pose, world, orig, exp)
         items: list[
             tuple[
+                int,
                 _EvalKey,
                 str | None,
                 str | None,
-                Any,
+                IdentityRecord,
                 Mapping[str, Landmark],
                 Mapping[str, Landmark] | None,
                 PoseOrigin,
@@ -247,68 +265,143 @@ class AnalysisSession:
             ]
         ] = []
 
-        if use_tracker:
-            assert self._tracker is not None
-            self._tracker.add_anchors(anchors)
-            world_poses = [
-                dict(person.world_landmarks) if person.world_landmarks else {}
-                for person in valid.persons
-            ]
-            tracker_frame = FrameObservation(
-                timestamp=timestamp,
-                width=valid.source.width,
-                height=valid.source.height,
-                poses=norm_poses,
-                world_poses=world_poses if any(world_poses) else [],
-                pose_origins=[person.pose_origin for person in valid.persons],
-            )
-            tracked = self._tracker.process_observation(self._frame_index, tracker_frame)
-            for t_obs in tracked.tracks:
-                explicit_orig: PoseOrigin | None = (
-                    None
-                    if t_obs.detection_index in inferred_indices
-                    else t_obs.candidate.pose_origin
+        unlabelled_indices: list[int] = []
+        if self._tracker is not None:
+            if policy in ("ignore", "reassociate"):
+                unlabelled_indices = list(range(len(valid.persons)))
+            else:
+                for idx, person in enumerate(valid.persons):
+                    if person.track_id is not None:
+                        orig = normalize_pose_origin(person.pose_origin)
+                        explicit_orig = None if idx in inferred_indices else orig
+                        ns = person.identity.track_namespace or ""
+                        items.append(
+                            (
+                                idx,
+                                ("ext", ns, person.track_id),
+                                person.track_id,
+                                None,
+                                person.identity,
+                                norm_poses[idx],
+                                dict(person.world_landmarks) if person.world_landmarks else None,
+                                orig,
+                                explicit_orig,
+                            )
+                        )
+                    else:
+                        unlabelled_indices.append(idx)
+
+            has_tracker_tracks = any(k[0] == "tracker" for k in self._active_track_keys)
+            if unlabelled_indices or has_tracker_tracks or not items:
+                # Remap any pose_index anchors for subset tracking if needed.
+                raw_anchors = list(anchors)
+                if len(unlabelled_indices) != len(valid.persons):
+                    idx_map = {orig_i: sub_i for sub_i, orig_i in enumerate(unlabelled_indices)}
+                    mapped_anchors = [
+                        replace(anc, pose_index=idx_map[anc.pose_index])
+                        if anc.pose_index is not None and anc.pose_index in idx_map
+                        else anc
+                        for anc in raw_anchors
+                        if anc.pose_index is None or anc.pose_index in idx_map
+                    ]
+                else:
+                    mapped_anchors = raw_anchors
+                self._tracker.add_anchors(mapped_anchors)
+
+                sub_poses = [norm_poses[i] for i in unlabelled_indices]
+                sub_world = [
+                    dict(valid.persons[i].world_landmarks or {})
+                    for i in unlabelled_indices
+                ]
+                sub_origins = [valid.persons[i].pose_origin for i in unlabelled_indices]
+                tracker_frame = FrameObservation(
+                    timestamp=timestamp,
+                    width=valid.source.width,
+                    height=valid.source.height,
+                    poses=sub_poses,
+                    world_poses=sub_world if any(sub_world) else [],
+                    pose_origins=sub_origins,
                 )
-                items.append(
-                    (
-                        ("track", t_obs.track_id),
-                        t_obs.track_id,
-                        t_obs.slot,
-                        t_obs.identity,
-                        t_obs.candidate.landmarks,
-                        t_obs.candidate.world_landmarks or None,
-                        t_obs.candidate.pose_origin,
-                        explicit_orig,
+                tracked = self._tracker.process_observation(self._frame_index, tracker_frame)
+                for t_obs in tracked.tracks:
+                    orig_idx = unlabelled_indices[t_obs.detection_index]
+                    explicit_orig = (
+                        None if orig_idx in inferred_indices else t_obs.candidate.pose_origin
                     )
-                )
+                    items.append(
+                        (
+                            orig_idx,
+                            ("tracker", self._config.session_id, t_obs.track_id),
+                            t_obs.track_id,
+                            t_obs.slot,
+                            t_obs.identity,
+                            t_obs.candidate.landmarks,
+                            t_obs.candidate.world_landmarks or None,
+                            t_obs.candidate.pose_origin,
+                            explicit_orig,
+                        )
+                    )
         else:
             for idx, person in enumerate(valid.persons):
                 orig = normalize_pose_origin(person.pose_origin)
                 explicit_orig = None if idx in inferred_indices else orig
-                eval_key: _EvalKey = (
-                    ("track", person.track_id)
-                    if person.track_id is not None
-                    else ("slot", idx)
-                )
-                items.append(
-                    (
-                        eval_key,
-                        person.track_id,
-                        None,
-                        person.identity,
-                        norm_poses[idx],
-                        dict(person.world_landmarks) if person.world_landmarks else None,
-                        orig,
-                        explicit_orig,
+                world = dict(person.world_landmarks) if person.world_landmarks else None
+                if policy != "ignore" and person.track_id is not None:
+                    ns = person.identity.track_namespace or ""
+                    items.append(
+                        (
+                            idx,
+                            ("ext", ns, person.track_id),
+                            person.track_id,
+                            None,
+                            person.identity,
+                            norm_poses[idx],
+                            world,
+                            orig,
+                            explicit_orig,
+                        )
                     )
-                )
+                else:
+                    stripped_id = (
+                        IdentityRecord(status="legacy_unknown", method="legacy_unverified")
+                        if policy == "ignore" and person.track_id is not None
+                        else person.identity
+                    )
+                    items.append(
+                        (
+                            idx,
+                            ("slot", "", idx),
+                            None,
+                            None,
+                            stripped_id,
+                            norm_poses[idx],
+                            world,
+                            orig,
+                            explicit_orig,
+                        )
+                    )
+
+        items.sort(key=lambda item: item[0])
+
+        observed_keys: set[_EvalKey] = {item[1] for item in items}
+        observed_track_keys: set[_TrackKey] = {
+            (item[1][0], item[1][1], str(item[1][2])) for item in items if item[2] is not None
+        }
+        lost_real_ids = tuple(
+            sorted(tid for (_kind, _ns, tid) in (self._active_track_keys - observed_track_keys))
+        )
+
+        # Process loss BEFORE calling _ensure_evaluators so active events close as "tracking_lost"
+        # prior to any capacity-triggered LRU eviction on newly arriving tracks.
+        for eval_key, eval_map in list(self._evaluators.items()):
+            if eval_key not in observed_keys:
+                for evaluator in eval_map.values():
+                    evaluator.update(timestamp, None)
 
         mcfg = self._config.metric_config
         track_results: list[TrackAnalysisResult] = []
-        observed_keys: set[_EvalKey] = set()
-        observed_real_ids: set[str] = set()
-
         for (
+            _orig_idx,
             eval_key,
             track_id,
             slot,
@@ -318,11 +411,7 @@ class AnalysisSession:
             pose_origin,
             explicit_orig,
         ) in items:
-            observed_keys.add(eval_key)
-            if track_id is not None:
-                observed_real_ids.add(track_id)
             display_only = pose_origin == "display_interpolated"
-
             metric_res = self._registry.execute(
                 self._plan,
                 landmarks,
@@ -368,13 +457,7 @@ class AnalysisSession:
                 )
             )
 
-        lost_real_ids = tuple(sorted(self._active_real_track_ids - observed_real_ids))
-        for eval_key, eval_map in list(self._evaluators.items()):
-            if eval_key not in observed_keys:
-                for evaluator in eval_map.values():
-                    evaluator.update(timestamp, None)
-
-        self._active_real_track_ids = observed_real_ids
+        self._active_track_keys = observed_track_keys
         self._last_timestamp = timestamp
         frame_result = FrameAnalysisResult(
             session_id=self._config.session_id,
@@ -405,7 +488,9 @@ class AnalysisSession:
         if self._provider is None:
             raise RuntimeError("AnalysisSession requires a PoseProvider for process_frame()")
         if self._cancelled:
-            h, w = (int(image.shape[0]), int(image.shape[1])) if hasattr(image, "shape") else (1, 1)
+            h, w = (
+                (int(image.shape[0]), int(image.shape[1])) if hasattr(image, "shape") else (1, 1)
+            )
             return FrameAnalysisResult(
                 session_id=self._config.session_id,
                 frame_index=self._frame_index,
@@ -430,10 +515,15 @@ class AnalysisSession:
         params: Mapping[str, Any] | None = None,
         cancel_check: Callable[[], bool] | None = None,
     ) -> Iterator[FrameAnalysisResult]:
-        """Yield frame analysis results lazily with bounded memory and cooperative cancellation."""
+        """Yield frame analysis results lazily without advancing upstream past cancellation.
+
+        Cooperative cancellation checks ``self.cancelled`` and ``cancel_check()`` before
+        calling ``next(iterator)`` on ``observations``; it cannot preempt a blocking upstream call.
+        """
         if self._closed:
             raise RuntimeError("AnalysisSession is closed")
-        for obs in observations:
+        iterator = iter(observations)
+        while True:
             if self._cancelled or (cancel_check is not None and cancel_check()):
                 self._cancelled = True
                 yield FrameAnalysisResult(
@@ -447,6 +537,10 @@ class AnalysisSession:
                     cancelled=True,
                     error="cancelled",
                 )
+                return
+            try:
+                obs = next(iterator)
+            except StopIteration:
                 return
             frame_anchors = (
                 anchors_by_frame.get(self._frame_index, ())

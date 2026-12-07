@@ -9,7 +9,7 @@ The format is based on Keep a Changelog.
 ### Added
 
 - **Stage 9A Session Isolation, Calibration, Temporal Processing & Unified Pipelines (`movement_core.temporal`, `movement_core.calibration`, `movement_core.pipelines`):**
-  - Added causal and offline zero-phase batch exponential smoothing (`exponential_smooth_step`, `smooth_series_causal`, `smooth_series_batch`) with irregular-timestamp checks, gap resets, and angular wrapping via `wrapped()`, plus instance-scoped `TemporalEvaluator` (`TemporalConfig`, `TemporalThreshold`, `TemporalEvent`, `TemporalSample`).
+  - Added causal and offline bidirectional (forward-then-backward) exponential smoothing (`exponential_smooth_step`, `smooth_series_causal`, `smooth_series_batch`) with irregular-timestamp checks, gap resets, and angular wrapping via `wrapped()`, plus instance-scoped `TemporalEvaluator` (`TemporalConfig`, `TemporalThreshold`, `TemporalEvent`, `TemporalSample`).
   - Added generic robust baseline & passage statistics (`TimeInterval`, `BaselineConfig`, `BaselineEstimate`, `IntervalSummary`, `RepeatabilityResult`, `estimate_baseline`, `summarize_intervals`, `check_repeatability`) with circular anchor unwrapping.
   - Added `AnalysisSession` (`PipelineConfig`, `TrackAnalysisResult`, `FrameAnalysisResult`) uniting `PoseProvider` raw-frame inference (`process_frame`), external landmark observations (`process_observation`), streaming iteration (`process_sequence`), `SessionTracker`, `MetricRegistry`, and bounded per-track temporal evaluators with explicit tracking loss (`lost_track_ids`), `display_interpolated` separation, cancellation, and deterministic `reset()` / `close()`.
   - Added `SessionTracker.add_anchors()` for runtime manual anchor insertion without disturbing consumed anchor indices.

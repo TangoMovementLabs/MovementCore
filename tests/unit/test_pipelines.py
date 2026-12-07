@@ -268,3 +268,154 @@ def test_raw_frame_and_landmark_parity_anchors_and_cancellation() -> None:
     )
     with pytest.raises(ContractValidationError, match="world_person_local"):
         AnalysisSession(cfg_lm).process_observation(bad_world)
+
+
+def test_policy_routing_namespace_isolation_non_pulling_cancel_and_loss_lru() -> None:
+    src = ObservationSource(
+        provider="ext", model_version="1.0", landmark_schema="compat_19", width=640, height=480
+    )
+    ext_id = None
+    from movement_core import IdentityRecord, ObservationEnvelope, PersonObservation
+
+    ext_id = IdentityRecord(
+        status="confirmed",
+        track_namespace="external",
+        association_score=0.95,
+        method="motion_continuity",
+        algorithm_version="1.0",
+        visually_verified=True,
+    )
+
+    # F-01: Mixed frame under validate_and_preserve keeps "external" while tracking unlabelled.
+    mixed_cfg = PipelineConfig(
+        session_id="qa",
+        metric_config=MetricExecutionConfig(requested_metrics=("head_forward",)),
+        tracking_config=TrackingConfig(),
+        tracking_policy="validate_and_preserve",
+    )
+    mixed_env = ObservationEnvelope(
+        session_id="qa",
+        timestamp_ms=0,
+        source=src,
+        persons=(
+            PersonObservation(landmarks=_pose(0.25), track_id="external", identity=ext_id),
+            PersonObservation(landmarks=_pose(0.75), track_id=None),
+        ),
+    )
+    mixed_res = AnalysisSession(mixed_cfg).process_observation(mixed_env)
+    assert [tr.track_id for tr in mixed_res.tracks] == ["external", "t001"]
+    assert mixed_res.tracks[0].identity == ext_id
+
+    # Policy "reassociate" and "ignore" route through tracker when configured, and "ignore" strips
+    # IDs even without a tracker.
+    reassoc_env = ObservationEnvelope(
+        session_id="qa",
+        timestamp_ms=0,
+        source=src,
+        persons=(PersonObservation(landmarks=_pose(0.25), track_id="external", identity=ext_id),),
+    )
+    reassoc_res = AnalysisSession(
+        PipelineConfig(
+            session_id="qa",
+            metric_config=MetricExecutionConfig(requested_metrics=("head_forward",)),
+            tracking_config=TrackingConfig(),
+            tracking_policy="reassociate",
+        )
+    ).process_observation(reassoc_env)
+    assert [tr.track_id for tr in reassoc_res.tracks] == ["t001"]
+
+    ignored_no_tracker = AnalysisSession(
+        PipelineConfig(
+            session_id="qa",
+            metric_config=MetricExecutionConfig(requested_metrics=("head_forward",)),
+            tracking_policy="ignore",
+        )
+    ).process_observation(reassoc_env)
+    assert [tr.track_id for tr in ignored_no_tracker.tracks] == [None]
+
+    # F-02: Namespace isolation prevents qa/t001 and external/t001 from sharing state or masking loss.
+    ns_cfg = PipelineConfig(
+        session_id="qa",
+        metric_config=MetricExecutionConfig(requested_metrics=("head_forward",)),
+        tracking_config=TrackingConfig(),
+        tracking_policy="validate_and_preserve",
+        temporal_configs={"head_forward": TemporalConfig(entry_duration_seconds=0.0, clear_duration_seconds=0.0)},
+        temporal_thresholds={"head_forward": TemporalThreshold(entry=0.10, clear=0.05)},
+        temporal_baselines={"head_forward": 0.0},
+    )
+    ns_sess = AnalysisSession(ns_cfg)
+    r_tracker = ns_sess.process_observation(FrameObservation(0.0, 640, 480, [_pose(0.30, head_offset=0.15)]))
+    assert r_tracker.tracks[0].track_id == "t001"
+    assert r_tracker.tracks[0].temporal["head_forward"].state == "DEVIATION"
+
+    colliding_ext = ObservationEnvelope(
+        session_id="qa",
+        timestamp_ms=200,
+        source=src,
+        persons=(
+            PersonObservation(
+                landmarks=_pose(0.65, head_offset=-0.04),
+                track_id="t001",
+                identity=ext_id,
+                pose_origin="detected",
+            ),
+        ),
+    )
+    r_ext = ns_sess.process_observation(colliding_ext)
+    assert r_ext.lost_track_ids == ("t001",)
+    fresh_sess = AnalysisSession(ns_cfg)
+    fresh_ext = fresh_sess.process_observation(colliding_ext)
+    assert r_ext.tracks[0].temporal["head_forward"].smoothed == pytest.approx(
+        fresh_ext.tracks[0].temporal["head_forward"].smoothed or 0.0, abs=1e-12
+    )
+    assert ns_sess.events("t001", track_namespace="qa")[-1].end_reason == "tracking_lost"
+    assert ns_sess.events("t001", track_namespace="external") == fresh_sess.events(
+        "t001", track_namespace="external"
+    )
+    assert ns_sess.events("t001", track_namespace="external") == ()
+
+    # F-03: Cooperative cancellation never pulls past the stopped frame.
+    pulled: list[int] = []
+
+    def _guarded_gen():  # type: ignore[no-untyped-def]
+        pulled.append(0)
+        yield FrameObservation(0.0, 640, 480, [_pose(0.30)])
+        pulled.append(1)
+        raise AssertionError("Iterator advanced past cancellation")
+
+    c_sess = AnalysisSession(ns_cfg)
+    seq_iter = c_sess.process_sequence(_guarded_gen())
+    first = next(seq_iter)
+    assert first.cancelled is False
+    c_sess.cancel()
+    sentinel = next(seq_iter)
+    assert sentinel.cancelled is True
+    assert pulled == [0]
+
+    # F-06: Same-frame disappearance closes active event as "tracking_lost" even under LRU=1.
+    lru_cfg = PipelineConfig(
+        session_id="lru",
+        metric_config=MetricExecutionConfig(requested_metrics=("head_forward",)),
+        tracking_policy="validate_and_preserve",
+        temporal_configs={"head_forward": TemporalConfig(entry_duration_seconds=0.0, clear_duration_seconds=0.0)},
+        temporal_thresholds={"head_forward": TemporalThreshold(entry=0.10, clear=0.05)},
+        temporal_baselines={"head_forward": 0.0},
+        max_track_evaluators=1,
+    )
+    lru_sess = AnalysisSession(lru_cfg)
+    old_env = ObservationEnvelope(
+        session_id="lru",
+        timestamp_ms=0,
+        source=src,
+        persons=(PersonObservation(landmarks=_pose(0.4, head_offset=0.15), track_id="old", identity=ext_id),),
+    )
+    new_env = ObservationEnvelope(
+        session_id="lru",
+        timestamp_ms=200,
+        source=src,
+        persons=(PersonObservation(landmarks=_pose(0.4, head_offset=0.0), track_id="new", identity=ext_id),),
+    )
+    assert lru_sess.process_observation(old_env).tracks[0].temporal["head_forward"].state == "DEVIATION"
+    second = lru_sess.process_observation(new_env)
+    assert second.lost_track_ids == ("old",)
+    assert lru_sess.events("old")[-1].end_reason == "tracking_lost"
