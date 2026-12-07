@@ -8,6 +8,13 @@ The format is based on Keep a Changelog.
 
 ### Added
 
+- **Stage 4 Optional MediaPipe & Vision Provider Interfaces (`movement_core.pose`, `movement_core.vision`):**
+  - Added optional `[project.optional-dependencies] mediapipe = ["mediapipe>=0.10.14,<0.11"]` extra while keeping `numpy>=2.0,<3` as the sole base requirement (no OpenCV or PyTorch dependency).
+  - Added provider-neutral pose contracts (`PoseProvider`, `PoseProviderConfig`, `MissingOptionalDependencyError`), pinned MediaPipe landmark mappings/manifest (`MEDIAPIPE_COMPAT_19_INDICES`, `MEDIAPIPE_FULL_33_INDICES`, `COMPAT_19_SKELETON_CONNECTIONS`, `MEDIAPIPE_MODEL_MANIFEST`, `verify_model_file`), factory dispatch (`create_pose_provider`, `list_pose_providers`), and lazy session-scoped `MediaPipePoseProvider` supporting raw BGR/RGB uint8 frames, monotonic VIDEO/IMAGE inference, `FrameObservation`, and Stage 2 `ObservationEnvelope` emission.
+  - Added `movement_core.vision` protocol & value contracts (`BoundingBox`, `PersonDetection`, `PersonMask`, `AppearanceDescriptor`, `PersonDetector`, `PersonSegmenter`, `AppearanceExtractor`).
+  - Added provider/vision unit tests (`tests/unit/test_pose_provider.py`) and updated base-only / optional-extra isolation checks (`tests/unit/test_library_only.py`, `tests/unit/test_contracts.py`).
+  - **Rollback note:** Stage 4 lives in additive `movement_core.pose` and `movement_core.vision` modules; base Stage 1–3 APIs remain unaffected.
+
 - **Stage 3 Persistent Identity Tracking (`movement_core.tracking`):**
   - Added `SessionTracker`, `track_sequence`, `TrackingConfig`, `TrackCandidate`, `TrackAnchor`, `AssignmentTrace`, `TrackedObservation`, `TrackedFrame`, `TrackingResult`, `canonical_xy`, `extract_pose_candidate`, and `filter_and_deduplicate_poses`.
   - Enforced session-isolated track ID allocation (no recycling of terminated IDs), safe `shot_cut` resets (`identity_break=True`, no silent A/B rebinding without anchors), raw-swap margin ambiguity checking even when a single feasible pair exists, and validated `TrackedFrame.to_observation_envelope()` export.

@@ -74,6 +74,15 @@ Stage 3 adds `SessionTracker` and `track_sequence` under `movement_core.tracking
 - **Ambiguity & gap checks:** Dual-track 1-to-1 matching checks the margin against the best alternative raw pair cost even when only one feasible pair clears `max_innovation_torso_lengths`, flagging `identity_break=True` (`status="ambiguous"`) and suppressing low-margin matches. Single-candidate assignments between two active tracks likewise require `diff >= min_margin_torso_lengths`. Unobserved tracks transition through `"occluded"` (`<= max_observation_gap_s`) and `"lost"` (`> max_observation_gap_s`), then `"reacquired"` on recovery.
 - **Stage 2 envelope compatibility:** `TrackedFrame.to_observation_envelope()` validates against Stage 2 `ObservationEnvelope`, marking `visually_verified=True` only when observed landmarks (`detected` / `crop_detected`) support a `confirmed` / `reacquired` motion track.
 
-## 6. Non-Claims
+## 6. Stage 4 Optional Pose Provider & Vision Contracts
+
+Stage 4 adds optional raw-frame inference and vision extension interfaces without adding any runtime dependency beyond `numpy`:
+
+- **Base-only boundary:** Importing `movement_core` or any submodule keeps `mediapipe`, `cv2`, `torch`, `pydantic`, and `PySide6` out of `sys.modules`. Constructing `MediaPipePoseProvider` without the `mediapipe` extra raises `MissingOptionalDependencyError` (`ImportError` subclass) with explicit installation guidance.
+- **Model verification:** `verify_model_file()` verifies local model files offline against `MEDIAPIPE_MODEL_MANIFEST` (pinned Apache-2.0 digests for `lite`, `full`, `heavy`) or explicit `expected_sha256` without performing network downloads.
+- **Provider lifecycle & parity:** `MediaPipePoseProvider` defaults to `delegate="CPU"`, `running_mode="VIDEO"`, `num_poses=2`, `variant="lite"`, `landmark_profile="compat_19"`, and `color_format="bgr"` (NumPy channel reversal without `cv2`). It enforces uint8 HxWx3 images, finite non-negative timestamps, monotonic millisecond scheduling in `VIDEO` mode, and `close()` idempotency (`RuntimeError` on use after close).
+- **Vision interfaces (`movement_core.vision`):** `BoundingBox`, `PersonDetection`, `PersonMask`, `AppearanceDescriptor`, `PersonDetector`, `PersonSegmenter`, and `AppearanceExtractor` provide typed contracts for optional downstream adapters.
+
+## 7. Non-Claims
 
 Outputs from `MovementCore` are experimental/informational geometric signals only and do not constitute clinical, medical, diagnostic, or artistic quality claims.

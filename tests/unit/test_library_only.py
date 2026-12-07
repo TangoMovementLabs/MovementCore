@@ -29,8 +29,11 @@ def test_distribution_metadata_has_no_entry_points_or_vision_deps() -> None:
     assert list(dist.entry_points) == []
 
     requires = list(dist.requires or [])
-    assert len(requires) == 1
-    assert requires[0].lower().startswith("numpy")
+    base_requires = [req for req in requires if "extra ==" not in req]
+    extra_requires = [req for req in requires if "extra ==" in req]
+    assert len(base_requires) == 1
+    assert base_requires[0].lower().startswith("numpy")
+    assert all("mediapipe" in req.lower() and "cv2" not in req.lower() for req in extra_requires)
 
     import movement_core
 
