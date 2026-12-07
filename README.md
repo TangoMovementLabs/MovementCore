@@ -1,6 +1,6 @@
 # MovementCore
 
-> **Status:** `0.1.0` — active `contracts`, `quality`, `geometry`, `tracking`, `pose` (optional `[mediapipe]`), `vision` (protocol contracts), `metrics` (configurable DAG registry), and `plugins` (external domain plugin protocol); remaining subpackages are scaffolded placeholders *(conditional Stages 5–7 remain deferred pending authorised annotated video recordings)*.
+> **Status:** `0.1.0` — active `contracts`, `quality`, `geometry`, `tracking`, `pose` (optional `[mediapipe]`), `vision` (protocol contracts), `metrics` (configurable DAG registry), `plugins`, `calibration`, `temporal`, and `pipelines` (`AnalysisSession`); remaining subpackages (`events`, `episodes`, `visualisation`) are scaffolded placeholders *(conditional Stages 5–7 remain deferred pending authorised annotated video recordings)*.
 
 Open-source, UI-independent movement analysis SDK providing standardised movement data contracts, landmark quality gates, pure 2D geometry primitives, session-scoped persistent identity tracking, configurable metric execution, and optional pose/vision/plugin interfaces.
 
@@ -23,6 +23,9 @@ See [docs/architecture.md](docs/architecture.md) and [docs/contracts.md](docs/co
 - **Pose Providers (`movement_core.pose`):** `MEDIAPIPE_COMPAT_19_INDICES`, `MEDIAPIPE_FULL_33_INDICES`, `COMPAT_19_SKELETON_CONNECTIONS`, `MEDIAPIPE_MODEL_MANIFEST`, `SUPPORTED_POSE_PROVIDERS`, `VALID_MODEL_VARIANTS`, `ModelVariant`, `ColorFormat`, `RunningMode`, `Delegate`, `LandmarkProfileName`, `MissingOptionalDependencyError`, `PoseProviderConfig`, `PoseProvider`, `MediaPipePoseProvider`, `create_pose_provider`, `list_pose_providers`, `verify_model_file`
 - **Metrics & Registry (`movement_core.metrics`):** `BUILTIN_METRIC_IDS`, `MetricComputeFn`, `MetricDefinition`, `MetricDependencyCycleError`, `MetricEvaluationContext`, `MetricExecutionConfig`, `MetricExecutionPlan`, `MetricExecutionResult`, `MetricRegistry`, `MetricRegistryError`, `MetricValidityPolicy`, `MetricValue`, `UnknownMetricError`, `create_default_registry`
 - **Plugins (`movement_core.plugins`):** `MetricPlugin`, `apply_metric_plugins`
+- **Calibration (`movement_core.calibration`):** `TimeInterval`, `BaselineConfig`, `BaselineEstimate`, `IntervalSummary`, `RepeatabilityResult`, `estimate_baseline`, `summarize_intervals`, `check_repeatability`
+- **Temporal (`movement_core.temporal`):** `TemporalState`, `TemporalSemantics`, `TemporalThreshold`, `TemporalConfig`, `TemporalEvent`, `TemporalSample`, `exponential_smooth_step`, `smooth_series_causal`, `smooth_series_batch`, `TemporalEvaluator`
+- **Pipelines (`movement_core.pipelines`):** `PipelineConfig`, `TrackAnalysisResult`, `FrameAnalysisResult`, `AnalysisSession`
 - **Vision Interfaces (`movement_core.vision`):** `BoundingBox`, `PersonDetection`, `PersonMask`, `AppearanceDescriptor`, `PersonDetector`, `PersonSegmenter`, `AppearanceExtractor`
 
 ## Directory Layout
@@ -36,16 +39,16 @@ src/movement_core/
   geometry/                  # Active in 0.1.0
   pose/                      # Active in 0.1.0 (Stage 4 optional MediaPipe provider)
   vision/                    # Active in 0.1.0 (Stage 4 detection/segmentation/appearance protocols)
-  calibration/               # Scaffold placeholder
+  calibration/               # Active in 0.1.0 (Stage 9A baseline and interval statistics)
   tracking/                  # Active in 0.1.0 (Stage 3 persistent identity)
-  temporal/                  # Scaffold placeholder
+  temporal/                  # Active in 0.1.0 (Stage 9A causal/batch filtering & hysteresis)
   metrics/                   # Active in 0.1.0 (Stage 8 metric registry and DAG execution)
   plugins/                   # Active in 0.1.0 (Stage 8 MetricPlugin protocol)
   events/                    # Scaffold placeholder
   episodes/                  # Scaffold placeholder
-  pipelines/                 # Scaffold placeholder
+  pipelines/                 # Active in 0.1.0 (Stage 9A AnalysisSession pipeline)
   visualisation/             # Scaffold placeholder
-examples/                    # Runnable offline metric registry and plugin examples
+examples/                    # Runnable offline metric registry, plugin, and pipeline examples
 benchmarks/
 schemas/
 docs/

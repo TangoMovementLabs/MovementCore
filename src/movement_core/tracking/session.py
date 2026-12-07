@@ -202,6 +202,14 @@ class SessionTracker:
         self._diagnostics: deque[dict[str, Any]] = deque(maxlen=hist_cap)
         self._traces: deque[AssignmentTrace] = deque(maxlen=hist_cap)
 
+    def add_anchors(self, anchors: Iterable[TrackAnchor]) -> None:
+        """Append and validate new manual anchors without shifting consumed anchor indices."""
+        incoming = list(anchors)
+        if not incoming:
+            return
+        _validate_anchors([*self._pending_anchors, *incoming])
+        self._pending_anchors.extend(_validate_anchors(incoming))
+
     @property
     def terminated_track_ids(self) -> tuple[str, ...]:
         """Track IDs retired within this session (never recycled)."""
