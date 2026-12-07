@@ -377,3 +377,111 @@ def test_mixed_landmark_origins_supplied_plan_validation_min_torso_and_callback_
     assert floor_res.execution_counts == {"torso_gated": 0}
     assert floor_res.results["torso_gated"].quality.valid is False
     assert floor_res.results["torso_gated"].quality.reason == "torso_below_min_pixels"
+
+
+def test_inferred_mixed_origin_fallback_plan_intermediates_and_torso_pixel_scale() -> None:
+    reg = create_default_registry()
+
+    # 1) MC8-RR-01: Inferred mixed provenance (left_ear propagated, right_* detected) falls back
+    #    to detected right side instead of blocking pose-wide, while explicit pose_origin="propagated"
+    #    still enforces the authoritative pose-level gate across both execute() and evaluate_envelope().
+    mixed_prop = _sample_pose()
+    mixed_prop["left_ear"] = Landmark(0.48, 0.18, 0.98, 0.98, origin="propagated")
+    cfg = MetricExecutionConfig(requested_metrics=("head_forward",))
+
+    inferred_res = reg.execute(cfg, mixed_prop, 640, 480, params={"side": "left"})
+    assert inferred_res.results["head_forward"].quality.valid is True
+    assert inferred_res.results["head_forward"].landmark_set_used == (
+        "right_ear",
+        "right_shoulder",
+        "right_hip",
+    )
+    assert inferred_res.results["head_forward"].pose_origin == "detected"
+
+    explicit_res = reg.execute(
+        cfg, mixed_prop, 640, 480, pose_origin="propagated", params={"side": "left"}
+    )
+    assert explicit_res.results["head_forward"].quality.valid is False
+    assert explicit_res.results["head_forward"].quality.reason == "propagated_pose_excluded_by_policy"
+    assert explicit_res.execution_counts == {"sagittal_posture_bundle": 0, "head_forward": 0}
+
+    # Verify evaluate_envelope path: authoritative propagated pose vs detected mixed-origin pose.
+    env_prop = movement_core.frame_observation_to_envelope(
+        FrameObservation(0.0, 640, 480, [mixed_prop], pose_origins=["propagated"])
+    )
+    env_prop_res = reg.evaluate_envelope(cfg, env_prop, person_index=0, params={"side": "left"})
+    assert env_prop_res.results["head_forward"].quality.valid is False
+    assert (
+        env_prop_res.results["head_forward"].quality.reason
+        == "propagated_pose_excluded_by_policy"
+    )
+
+    env_det = movement_core.frame_observation_to_envelope(
+        FrameObservation(0.0, 640, 480, [mixed_prop], pose_origins=["detected"])
+    )
+    env_det_res = reg.evaluate_envelope(cfg, env_det, person_index=0, params={"side": "left"})
+    assert env_det_res.results["head_forward"].quality.valid is True
+    assert env_det_res.results["head_forward"].landmark_set_used == (
+        "right_ear",
+        "right_shoulder",
+        "right_hip",
+    )
+
+    # 2) MC8-RR-02: Supplied plan with forged required_intermediates is rejected before callbacks run.
+    resolved = reg.resolve_plan(["head_forward"])
+    forged_meta = MetricExecutionPlan(
+        requested_metrics=resolved.requested_metrics,
+        execution_order=resolved.execution_order,
+        required_intermediates=("extra",),
+    )
+    with pytest.raises(MetricRegistryError, match="required_intermediates"):
+        reg.execute(forged_meta, _sample_pose(), 640, 480)
+
+    # 3) MC8-RR-03: min_torso_pixels uses Stage 1 pixel() scaling (width/height, not height - 1).
+    scale_pose = {
+        "left_shoulder": Landmark(0.5, 0.25, 0.98, 0.98),
+        "left_hip": Landmark(0.5, 0.75, 0.98, 0.98),
+    }
+    scale_reg = MetricRegistry()
+    scale_calls = 0
+
+    def _scale_fn(ctx: MetricEvaluationContext, _deps: Mapping[str, MetricValue]) -> MetricValue:
+        nonlocal scale_calls
+        scale_calls += 1
+        return MetricValue(
+            "scale_pass", "1.0", "px", 50.5, QualityResult(True), pose_origin=ctx.pose_origin
+        )
+
+    scale_reg.register(
+        MetricDefinition(
+            "scale_pass",
+            "1.0",
+            "px",
+            validity_policy=MetricValidityPolicy(min_torso_pixels=50.25),
+        ),
+        _scale_fn,
+    )
+    scale_reg.register(
+        MetricDefinition(
+            "scale_fail",
+            "1.0",
+            "px",
+            validity_policy=MetricValidityPolicy(min_torso_pixels=50.75),
+        ),
+        lambda ctx, deps: MetricValue(
+            "scale_fail", "1.0", "px", 50.5, QualityResult(True), pose_origin=ctx.pose_origin
+        ),
+    )
+    pass_res = scale_reg.execute(
+        MetricExecutionConfig(requested_metrics=("scale_pass",)), scale_pose, 101, 101
+    )
+    assert pass_res.results["scale_pass"].quality.valid is True
+    assert scale_calls == 1
+    assert pass_res.execution_counts == {"scale_pass": 1}
+
+    fail_res = scale_reg.execute(
+        MetricExecutionConfig(requested_metrics=("scale_fail",)), scale_pose, 101, 101
+    )
+    assert fail_res.results["scale_fail"].quality.valid is False
+    assert fail_res.results["scale_fail"].quality.reason == "torso_below_min_pixels"
+    assert fail_res.execution_counts == {"scale_fail": 0}

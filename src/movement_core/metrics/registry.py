@@ -17,6 +17,7 @@ from movement_core.contracts import (
     infer_pose_origin,
     normalize_pose_origin,
 )
+from movement_core.geometry import pixel
 from movement_core.quality import reliable
 
 from .models import (
@@ -102,15 +103,15 @@ def _measure_torso_pixels(
     ls, rs = _usable("left_shoulder"), _usable("right_shoulder")
     lh, rh = _usable("left_hip"), _usable("right_hip")
     if ls is not None and rs is not None and lh is not None and rh is not None:
-        dx = ((ls.x + rs.x) * 0.5 - (lh.x + rh.x) * 0.5) * max(1, width - 1)
-        dy = ((lh.y + rh.y) * 0.5 - (ls.y + rs.y) * 0.5) * max(1, height - 1)
-        dist = math.hypot(dx, dy)
+        s_mid = 0.5 * (pixel(ls, width, height) + pixel(rs, width, height))
+        h_mid = 0.5 * (pixel(lh, width, height) + pixel(rh, width, height))
+        delta = s_mid - h_mid
+        dist = math.hypot(float(delta[0]), float(delta[1]))
         return dist if math.isfinite(dist) else None
     for s_lm, h_lm in ((ls, lh), (rs, rh)):
         if s_lm is not None and h_lm is not None:
-            dx = (s_lm.x - h_lm.x) * max(1, width - 1)
-            dy = (h_lm.y - s_lm.y) * max(1, height - 1)
-            dist = math.hypot(dx, dy)
+            delta = pixel(s_lm, width, height) - pixel(h_lm, width, height)
+            dist = math.hypot(float(delta[0]), float(delta[1]))
             return dist if math.isfinite(dist) else None
     return None
 
@@ -266,19 +267,40 @@ class MetricRegistry:
                 f"coordinate_system must be one of {sorted(VALID_COORDINATE_SYSTEMS)}"
             )
 
+        explicit_pose_origin = pose_origin is not None
         eff_origin: PoseOrigin = normalize_pose_origin(
             pose_origin if pose_origin is not None else infer_pose_origin(pose)
+        )
+        lm_default_origin: PoseOrigin = eff_origin if explicit_pose_origin else "detected"
+        has_observed_origin = any(
+            normalize_pose_origin(getattr(lm, "origin", lm_default_origin), lm_default_origin)
+            in ("detected", "crop_detected")
+            for lm in pose.values()
         )
         eff_params = dict(params) if params is not None else {}
         preferred_side = eff_params.get("side")
 
         # Validate supplied plans against current registry DAG before running any callback.
         expected_plan = self.resolve_plan(plan.requested_metrics)
+        if tuple(plan.requested_metrics) != expected_plan.requested_metrics:
+            raise MetricRegistryError(
+                "Supplied MetricExecutionPlan contains duplicate requested_metrics"
+            )
         if len(plan.execution_order) != len(set(plan.execution_order)):
             raise MetricRegistryError("Supplied MetricExecutionPlan contains duplicate nodes")
         if set(plan.execution_order) != set(expected_plan.execution_order):
             raise MetricRegistryError(
                 "Supplied MetricExecutionPlan does not match requested dependency closure"
+            )
+        req_set = set(expected_plan.requested_metrics)
+        expected_intermediates = tuple(
+            mid
+            for mid in plan.execution_order
+            if self._entries[mid][0].intermediate and mid not in req_set
+        )
+        if tuple(plan.required_intermediates) != expected_intermediates:
+            raise MetricRegistryError(
+                "Supplied MetricExecutionPlan has mismatched required_intermediates"
             )
         order_pos = {mid: pos for pos, mid in enumerate(plan.execution_order)}
         for mid in plan.execution_order:
@@ -325,7 +347,16 @@ class MetricRegistry:
                 )
                 continue
 
-            if eff_origin == "propagated" and not metric_allow_prop:
+            can_filter_mixed_inferred = (
+                not explicit_pose_origin
+                and has_observed_origin
+                and bool(defn.required_landmark_sets or defn.dependencies)
+            )
+            if (
+                eff_origin == "propagated"
+                and not metric_allow_prop
+                and not can_filter_mixed_inferred
+            ):
                 computed[mid] = MetricValue(
                     metric_id=defn.metric_id,
                     version=defn.version,
@@ -358,13 +389,14 @@ class MetricRegistry:
                 continue
 
             selected_set: tuple[str, ...] | None = None
+            node_origin: PoseOrigin = eff_origin
             if defn.required_landmark_sets:
                 selected_set, lm_reason = _select_reliable_landmark_set(
                     pose,
                     defn.required_landmark_sets,
                     metric_conf,
                     preferred_side,
-                    pose_origin=eff_origin,
+                    pose_origin=lm_default_origin,
                     allow_propagated=metric_allow_prop,
                 )
                 if selected_set is None:
@@ -377,6 +409,17 @@ class MetricRegistry:
                         pose_origin=eff_origin,
                     )
                     continue
+                if not explicit_pose_origin:
+                    node_origin = infer_pose_origin(
+                        {name: pose[name] for name in selected_set if name in pose},
+                        lm_default_origin,
+                    )
+            elif not explicit_pose_origin and dep_map:
+                dep_origins = [d.pose_origin for d in dep_map.values()]
+                if all(orig in ("detected", "crop_detected") for orig in dep_origins):
+                    node_origin = (
+                        "crop_detected" if "crop_detected" in dep_origins else "detected"
+                    )
 
             if defn.validity_policy.min_torso_pixels > 0.0:
                 torso_px = _measure_torso_pixels(
@@ -384,7 +427,7 @@ class MetricRegistry:
                     width,
                     height,
                     metric_conf,
-                    pose_origin=eff_origin,
+                    pose_origin=lm_default_origin,
                     allow_propagated=metric_allow_prop,
                 )
                 if torso_px is None or torso_px < defn.validity_policy.min_torso_pixels:
@@ -394,7 +437,7 @@ class MetricRegistry:
                         unit=defn.unit,
                         value=None,
                         quality=QualityResult(False, "torso_below_min_pixels"),
-                        pose_origin=eff_origin,
+                        pose_origin=node_origin,
                     )
                     continue
 
@@ -404,7 +447,7 @@ class MetricRegistry:
                 height=height,
                 facing=eff_facing,
                 confidence=metric_conf,
-                pose_origin=eff_origin,
+                pose_origin=node_origin,
                 world_pose=world_pose,
                 coordinate_system=coordinate_system,
                 params=eff_params,
@@ -421,11 +464,10 @@ class MetricRegistry:
                     value=None,
                     quality=QualityResult(False, f"degenerate_geometry:{exc}"),
                     landmark_set_used=selected_set,
-                    pose_origin=eff_origin,
+                    pose_origin=node_origin,
                 )
             computed[mid] = val
 
-        req_set = set(plan.requested_metrics)
         out_results = {
             mid: computed[mid]
             for mid in plan.execution_order
@@ -465,6 +507,11 @@ class MetricRegistry:
             if person_index < len(frame.world_poses) and frame.world_poses[person_index]
             else None
         )
+        explicit_origin: PoseOrigin | None = (
+            normalize_pose_origin(frame.pose_origins[person_index])
+            if 0 <= person_index < len(frame.pose_origins)
+            else None
+        )
         return self.execute(
             plan_or_config,
             frame.poses[person_index],
@@ -472,7 +519,7 @@ class MetricRegistry:
             frame.height,
             facing=facing,
             confidence=confidence,
-            pose_origin=frame.pose_origin_at(person_index),
+            pose_origin=explicit_origin,
             world_pose=world,
             coordinate_system="image_normalized",
             params=params,
