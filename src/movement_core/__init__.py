@@ -47,6 +47,23 @@ from .contracts import (
     validate_observation_sequence,
 )
 from .geometry import calculate, pixel, torso_axis_alignment, wrapped
+from .metrics import (
+    BUILTIN_METRIC_IDS,
+    MetricComputeFn,
+    MetricDefinition,
+    MetricDependencyCycleError,
+    MetricEvaluationContext,
+    MetricExecutionConfig,
+    MetricExecutionPlan,
+    MetricExecutionResult,
+    MetricRegistry,
+    MetricRegistryError,
+    MetricValidityPolicy,
+    MetricValue,
+    UnknownMetricError,
+    create_default_registry,
+)
+from .plugins import MetricPlugin, apply_metric_plugins
 from .pose import (
     COMPAT_19_SKELETON_CONNECTIONS,
     MEDIAPIPE_COMPAT_19_INDICES,
@@ -98,6 +115,7 @@ from .vision import (
 __version__ = "0.1.0"
 
 __all__ = [
+    "BUILTIN_METRIC_IDS",
     "COMPAT_19_SKELETON_CONNECTIONS",
     "CONTRACT_VERSION",
     "CORE_LANDMARKS",
@@ -131,6 +149,18 @@ __all__ = [
     "LandmarkProfileName",
     "ManualAnchor",
     "MediaPipePoseProvider",
+    "MetricComputeFn",
+    "MetricDefinition",
+    "MetricDependencyCycleError",
+    "MetricEvaluationContext",
+    "MetricExecutionConfig",
+    "MetricExecutionPlan",
+    "MetricExecutionResult",
+    "MetricPlugin",
+    "MetricRegistry",
+    "MetricRegistryError",
+    "MetricValidityPolicy",
+    "MetricValue",
     "MissingOptionalDependencyError",
     "ModelVariant",
     "ObservationEnvelope",
@@ -154,10 +184,13 @@ __all__ = [
     "TrackedObservation",
     "TrackingConfig",
     "TrackingResult",
+    "UnknownMetricError",
     "__version__",
+    "apply_metric_plugins",
     "are_near_duplicate_candidates",
     "calculate",
     "canonical_xy",
+    "create_default_registry",
     "create_pose_provider",
     "envelope_to_frame_observation",
     "extract_pose_candidate",

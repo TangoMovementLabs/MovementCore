@@ -83,6 +83,15 @@ Stage 4 adds optional raw-frame inference and vision extension interfaces withou
 - **Provider lifecycle & parity:** `MediaPipePoseProvider` defaults to `delegate="CPU"`, `running_mode="VIDEO"`, `num_poses=2`, `variant="lite"`, `landmark_profile="compat_19"`, and `color_format="bgr"` (NumPy channel reversal without `cv2`). It enforces uint8 HxWx3 images, finite non-negative timestamps, monotonic millisecond scheduling in `VIDEO` mode, and `close()` idempotency (`RuntimeError` on use after close).
 - **Vision interfaces (`movement_core.vision`):** `BoundingBox`, `PersonDetection`, `PersonMask`, `AppearanceDescriptor`, `PersonDetector`, `PersonSegmenter`, and `AppearanceExtractor` provide typed contracts for optional downstream adapters.
 
-## 7. Non-Claims
+## 7. Stage 8 Configurable Metric Registry & Plugins
+
+Stage 8 adds `movement_core.metrics` and `movement_core.plugins` for declarative, dependency-aware metric execution without global mutable state:
+
+- **Registry & DAG planning (`MetricRegistry`):** Unknown metric IDs or transitive dependencies raise `UnknownMetricError`; cycles raise `MetricDependencyCycleError`. `resolve_plan()` produces a topological order containing strictly the requested metrics and their required transitive dependencies.
+- **Single-pass intermediate reuse:** Shared intermediate definitions (such as built-in `"sagittal_posture_bundle"`) execute at most once per `execute()` or `evaluate_envelope()` call; unrequested metrics do not execute.
+- **Policy & quality guarantees:** `display_interpolated` poses are always rejected (`"display_only_pose_not_measurable"`), `propagated` poses require explicit `allow_propagated=True`, missing/unreliable alternative landmark sets and degenerate geometry emit explicit `QualityResult(False, reason=...)` values instead of fabricated zeros.
+- **Domain plugins (`MetricPlugin`):** External plugins register custom domain metrics onto session-owned `MetricRegistry` instances via `apply_metric_plugins()`, preserving the strict boundary that `MovementCore` never imports downstream applications.
+
+## 8. Non-Claims
 
 Outputs from `MovementCore` are experimental/informational geometric signals only and do not constitute clinical, medical, diagnostic, or artistic quality claims.

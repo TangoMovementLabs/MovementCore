@@ -12,8 +12,10 @@ from typing import Any
 from movement_core import (
     FrameObservation,
     Landmark,
+    MetricExecutionConfig,
     SessionTracker,
     calculate,
+    create_default_registry,
     envelope_to_frame_observation,
     ingest_observation,
     pixel,
@@ -118,3 +120,32 @@ def test_concurrent_session_trackers_remain_strictly_isolated() -> None:
             )
         )
     assert out == [seq_a, seq_b, seq_a, seq_b]
+
+
+def test_concurrent_metric_registries_remain_isolated() -> None:
+    def _pose_at(cx: float) -> dict[str, Landmark]:
+        return {
+            "left_ear": Landmark(cx - 0.01, 0.20, 0.98, 0.98),
+            "left_shoulder": Landmark(cx - 0.04, 0.35, 0.98, 0.98),
+            "right_shoulder": Landmark(cx + 0.04, 0.35, 0.98, 0.98),
+            "left_hip": Landmark(cx - 0.03, 0.62, 0.98, 0.98),
+            "right_hip": Landmark(cx + 0.03, 0.62, 0.98, 0.98),
+        }
+
+    def run_metrics(cx: float) -> tuple[float, float]:
+        reg = create_default_registry()
+        cfg = MetricExecutionConfig(
+            requested_metrics=("head_forward", "trunk_inclination"), facing="right"
+        )
+        res = reg.execute(cfg, _pose_at(cx), 640, 480)
+        assert res.execution_counts["sagittal_posture_bundle"] == 1
+        return (
+            round(float(res.results["head_forward"].value), 9),
+            round(float(res.results["trunk_inclination"].value), 9),
+        )
+
+    seq1 = run_metrics(0.30)
+    seq2 = run_metrics(0.70)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(run_metrics, [0.30, 0.70, 0.30, 0.70]))
+    assert results == [seq1, seq2, seq1, seq2]

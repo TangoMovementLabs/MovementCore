@@ -1,0 +1,390 @@
+"""Instance-scoped metric registry, topological dependency planner, and executor."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from typing import Any, Literal
+
+from movement_core.contracts import (
+    VALID_COORDINATE_SYSTEMS,
+    CoordinateSystem,
+    Landmark,
+    ObservationEnvelope,
+    PoseOrigin,
+    QualityResult,
+    envelope_to_frame_observation,
+    infer_pose_origin,
+    normalize_pose_origin,
+)
+from movement_core.quality import reliable
+
+from .models import (
+    MetricDefinition,
+    MetricDependencyCycleError,
+    MetricEvaluationContext,
+    MetricExecutionConfig,
+    MetricExecutionPlan,
+    MetricExecutionResult,
+    MetricRegistryError,
+    MetricValue,
+    UnknownMetricError,
+)
+
+MetricComputeFn = Callable[[MetricEvaluationContext, Mapping[str, MetricValue]], MetricValue]
+
+
+def _order_landmark_alternatives(
+    alternatives: tuple[tuple[str, ...], ...],
+    preferred_side: object,
+) -> tuple[tuple[str, ...], ...]:
+    if preferred_side not in ("left", "right") or len(alternatives) <= 1:
+        return alternatives
+    prefix = f"{preferred_side}_"
+    matching = [alt for alt in alternatives if any(name.startswith(prefix) for name in alt)]
+    others = [alt for alt in alternatives if alt not in matching]
+    return (*matching, *others)
+
+
+def _select_reliable_landmark_set(
+    pose: Mapping[str, Landmark],
+    alternatives: tuple[tuple[str, ...], ...],
+    confidence: float,
+    preferred_side: object,
+) -> tuple[str, ...] | None:
+    ordered = _order_landmark_alternatives(alternatives, preferred_side)
+    for lset in ordered:
+        if all(reliable(pose.get(name), confidence) for name in lset):
+            return lset
+    return None
+
+
+class MetricRegistry:
+    """Instance-scoped registry and deterministic DAG executor for metrics."""
+
+    def __init__(self) -> None:
+        self._entries: dict[str, tuple[MetricDefinition, MetricComputeFn]] = {}
+
+    def register(
+        self,
+        definition: MetricDefinition,
+        compute: MetricComputeFn,
+        *,
+        overwrite: bool = False,
+    ) -> None:
+        """Register a metric definition and its compute callable on this registry instance."""
+        if not isinstance(definition, MetricDefinition):
+            raise TypeError("definition must be a MetricDefinition instance")
+        if not callable(compute):
+            raise TypeError("compute must be callable")
+        if not isinstance(overwrite, bool):
+            raise TypeError("overwrite must be bool")
+        if not overwrite and definition.metric_id in self._entries:
+            raise MetricRegistryError(
+                f"Metric {definition.metric_id!r} is already registered"
+            )
+        self._entries[definition.metric_id] = (definition, compute)
+
+    def get_definition(self, metric_id: str) -> MetricDefinition:
+        """Return registered metadata for ``metric_id`` or raise ``UnknownMetricError``."""
+        entry = self._entries.get(metric_id)
+        if entry is None:
+            raise UnknownMetricError(f"Unknown metric: {metric_id!r}")
+        return entry[0]
+
+    def list_metrics(self, *, include_intermediates: bool = False) -> tuple[str, ...]:
+        """List registered metric IDs in sorted order."""
+        return tuple(
+            sorted(
+                mid
+                for mid, (defn, _) in self._entries.items()
+                if include_intermediates or not defn.intermediate
+            )
+        )
+
+    def resolve_plan(self, requested_metrics: Sequence[str]) -> MetricExecutionPlan:
+        """Resolve a deterministic dependency-first execution plan for ``requested_metrics``."""
+        if not requested_metrics or isinstance(requested_metrics, str | bytes):
+            raise MetricRegistryError("requested_metrics must be a non-empty sequence of IDs")
+        dedup_requested: list[str] = []
+        seen_req: set[str] = set()
+        for raw_id in requested_metrics:
+            if not isinstance(raw_id, str):
+                raise TypeError("Every requested metric ID must be a string")
+            if not raw_id.strip():
+                raise MetricRegistryError("Metric IDs must be non-empty strings")
+            if raw_id not in seen_req:
+                seen_req.add(raw_id)
+                dedup_requested.append(raw_id)
+
+        visiting: list[str] = []
+        visited: set[str] = set()
+        order: list[str] = []
+
+        def _visit(mid: str) -> None:
+            if mid in visited:
+                return
+            if mid in visiting:
+                idx = visiting.index(mid)
+                cycle = " -> ".join([*visiting[idx:], mid])
+                raise MetricDependencyCycleError(f"Metric dependency cycle detected: {cycle}")
+            entry = self._entries.get(mid)
+            if entry is None:
+                raise UnknownMetricError(f"Unknown metric or dependency: {mid!r}")
+            defn, _ = entry
+            visiting.append(mid)
+            for dep in defn.dependencies:
+                _visit(dep)
+            visiting.pop()
+            visited.add(mid)
+            order.append(mid)
+
+        for req_id in dedup_requested:
+            _visit(req_id)
+
+        intermediates = tuple(
+            mid
+            for mid in order
+            if self._entries[mid][0].intermediate and mid not in seen_req
+        )
+        return MetricExecutionPlan(
+            requested_metrics=tuple(dedup_requested),
+            execution_order=tuple(order),
+            required_intermediates=intermediates,
+        )
+
+    def execute(
+        self,
+        plan_or_config: MetricExecutionPlan | MetricExecutionConfig,
+        pose: Mapping[str, Landmark],
+        width: int,
+        height: int,
+        *,
+        facing: Literal["right", "left"] | None = None,
+        confidence: float | None = None,
+        pose_origin: PoseOrigin | None = None,
+        world_pose: Mapping[str, Landmark] | None = None,
+        coordinate_system: CoordinateSystem = "image_normalized",
+        params: Mapping[str, Any] | None = None,
+        include_intermediates: bool | None = None,
+        allow_propagated: bool | None = None,
+    ) -> MetricExecutionResult:
+        """Execute ``plan_or_config`` deterministically with shared intermediate reuse."""
+        if isinstance(plan_or_config, MetricExecutionConfig):
+            plan = self.resolve_plan(plan_or_config.requested_metrics)
+            eff_facing: Literal["right", "left"] = (
+                facing if facing is not None else plan_or_config.facing
+            )
+            eff_conf = (
+                confidence if confidence is not None else plan_or_config.confidence
+            )
+            eff_allow_prop = (
+                allow_propagated
+                if allow_propagated is not None
+                else plan_or_config.allow_propagated
+            )
+            eff_include_inter = (
+                include_intermediates
+                if include_intermediates is not None
+                else plan_or_config.include_intermediates
+            )
+        elif isinstance(plan_or_config, MetricExecutionPlan):
+            plan = plan_or_config
+            eff_facing = facing if facing is not None else "right"
+            eff_conf = confidence if confidence is not None else 0.5
+            eff_allow_prop = bool(allow_propagated) if allow_propagated is not None else False
+            eff_include_inter = (
+                bool(include_intermediates) if include_intermediates is not None else False
+            )
+        else:
+            raise TypeError("plan_or_config must be MetricExecutionPlan or MetricExecutionConfig")
+
+        if isinstance(width, bool) or not isinstance(width, int) or width < 1:
+            raise ValueError("width must be an int >= 1")
+        if isinstance(height, bool) or not isinstance(height, int) or height < 1:
+            raise ValueError("height must be an int >= 1")
+        if eff_facing not in ("right", "left"):
+            raise ValueError("facing must be 'right' or 'left'")
+        if coordinate_system not in VALID_COORDINATE_SYSTEMS:
+            raise ValueError(
+                f"coordinate_system must be one of {sorted(VALID_COORDINATE_SYSTEMS)}"
+            )
+
+        eff_origin: PoseOrigin = normalize_pose_origin(
+            pose_origin if pose_origin is not None else infer_pose_origin(pose)
+        )
+        eff_params = dict(params) if params is not None else {}
+        preferred_side = eff_params.get("side")
+
+        # Validate that every plan node still exists in this registry before running.
+        for mid in plan.execution_order:
+            if mid not in self._entries:
+                raise UnknownMetricError(f"Unknown metric in plan: {mid!r}")
+
+        computed: dict[str, MetricValue] = {}
+        exec_counts: dict[str, int] = {}
+
+        for mid in plan.execution_order:
+            if mid in computed:
+                continue
+            defn, fn = self._entries[mid]
+            exec_counts[mid] = 1
+            metric_conf = max(float(eff_conf), defn.validity_policy.confidence)
+            metric_allow_prop = eff_allow_prop or defn.validity_policy.allow_propagated
+
+            if defn.coordinate_system != coordinate_system:
+                computed[mid] = MetricValue(
+                    metric_id=defn.metric_id,
+                    version=defn.version,
+                    unit=defn.unit,
+                    value=None,
+                    quality=QualityResult(
+                        False,
+                        f"coordinate_system_mismatch:expected_{defn.coordinate_system}",
+                    ),
+                    pose_origin=eff_origin,
+                )
+                continue
+
+            if eff_origin == "display_interpolated":
+                computed[mid] = MetricValue(
+                    metric_id=defn.metric_id,
+                    version=defn.version,
+                    unit=defn.unit,
+                    value=None,
+                    quality=QualityResult(False, "display_only_pose_not_measurable"),
+                    pose_origin=eff_origin,
+                )
+                continue
+
+            if eff_origin == "propagated" and not metric_allow_prop:
+                computed[mid] = MetricValue(
+                    metric_id=defn.metric_id,
+                    version=defn.version,
+                    unit=defn.unit,
+                    value=None,
+                    quality=QualityResult(False, "propagated_pose_excluded_by_policy"),
+                    pose_origin=eff_origin,
+                )
+                continue
+
+            failed_dep: MetricValue | None = None
+            dep_map: dict[str, MetricValue] = {}
+            for dep_id in defn.dependencies:
+                dep_val = computed[dep_id]
+                dep_map[dep_id] = dep_val
+                if not dep_val.quality.valid and failed_dep is None:
+                    failed_dep = dep_val
+            if failed_dep is not None:
+                computed[mid] = MetricValue(
+                    metric_id=defn.metric_id,
+                    version=defn.version,
+                    unit=defn.unit,
+                    value=None,
+                    quality=QualityResult(
+                        False,
+                        f"dependency_unavailable:{failed_dep.metric_id}:{failed_dep.quality.reason}",
+                    ),
+                    pose_origin=eff_origin,
+                )
+                continue
+
+            selected_set: tuple[str, ...] | None = None
+            if defn.required_landmark_sets:
+                selected_set = _select_reliable_landmark_set(
+                    pose,
+                    defn.required_landmark_sets,
+                    metric_conf,
+                    preferred_side,
+                )
+                if selected_set is None:
+                    computed[mid] = MetricValue(
+                        metric_id=defn.metric_id,
+                        version=defn.version,
+                        unit=defn.unit,
+                        value=None,
+                        quality=QualityResult(False, "missing_or_unreliable_landmarks"),
+                        pose_origin=eff_origin,
+                    )
+                    continue
+
+            ctx = MetricEvaluationContext(
+                pose=pose,
+                width=width,
+                height=height,
+                facing=eff_facing,
+                confidence=metric_conf,
+                pose_origin=eff_origin,
+                world_pose=world_pose,
+                coordinate_system=coordinate_system,
+                params=eff_params,
+                selected_landmark_set=selected_set,
+            )
+            try:
+                val = fn(ctx, dep_map)
+            except ValueError as exc:
+                val = MetricValue(
+                    metric_id=defn.metric_id,
+                    version=defn.version,
+                    unit=defn.unit,
+                    value=None,
+                    quality=QualityResult(False, f"degenerate_geometry:{exc}"),
+                    landmark_set_used=selected_set,
+                    pose_origin=eff_origin,
+                )
+            computed[mid] = val
+
+        req_set = set(plan.requested_metrics)
+        out_results = {
+            mid: computed[mid]
+            for mid in plan.execution_order
+            if mid in req_set or (eff_include_inter and not self._entries[mid][0].intermediate)
+            or (eff_include_inter and self._entries[mid][0].intermediate)
+        }
+        return MetricExecutionResult(
+            plan=plan,
+            results=out_results,
+            execution_counts=exec_counts,
+        )
+
+    def evaluate_envelope(
+        self,
+        plan_or_config: MetricExecutionPlan | MetricExecutionConfig,
+        envelope: ObservationEnvelope,
+        *,
+        person_index: int = 0,
+        facing: Literal["right", "left"] | None = None,
+        confidence: float | None = None,
+        params: Mapping[str, Any] | None = None,
+        include_intermediates: bool | None = None,
+        allow_propagated: bool | None = None,
+    ) -> MetricExecutionResult:
+        """Evaluate metrics on one person from a validated Stage 2 ``ObservationEnvelope``."""
+        frame = envelope_to_frame_observation(envelope)
+        if (
+            isinstance(person_index, bool)
+            or not isinstance(person_index, int)
+            or person_index < 0
+            or person_index >= len(frame.poses)
+        ):
+            raise IndexError(
+                f"person_index {person_index} out of range for {len(frame.poses)} persons"
+            )
+        world = (
+            frame.world_poses[person_index]
+            if person_index < len(frame.world_poses) and frame.world_poses[person_index]
+            else None
+        )
+        return self.execute(
+            plan_or_config,
+            frame.poses[person_index],
+            frame.width,
+            frame.height,
+            facing=facing,
+            confidence=confidence,
+            pose_origin=frame.pose_origin_at(person_index),
+            world_pose=world,
+            coordinate_system="image_normalized",
+            params=params,
+            include_intermediates=include_intermediates,
+            allow_propagated=allow_propagated,
+        )

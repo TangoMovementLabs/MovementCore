@@ -8,6 +8,13 @@ The format is based on Keep a Changelog.
 
 ### Added
 
+- **Stage 8 Configurable Metric Registry & Deterministic Execution (`movement_core.metrics`, `movement_core.plugins`):**
+  - Added `MetricRegistry`, `MetricDefinition`, `MetricValue`, `MetricEvaluationContext`, `MetricExecutionConfig`, `MetricExecutionPlan`, `MetricExecutionResult`, `MetricValidityPolicy`, and typed registry/cycle errors (`MetricRegistryError`, `UnknownMetricError`, `MetricDependencyCycleError`).
+  - Registered built-in metrics via `create_default_registry()` (`head_forward`, `head_inclination`, `trunk_inclination` sharing single-execution intermediate `"sagittal_posture_bundle"`, plus `torso_axis_tilt` and generic `knee_flexion`).
+  - Enforced topological selective execution (unknown IDs & dependency cycles rejected, unrequested nodes never run), explicit `QualityResult` unavailability reasons (`display_interpolated`, `propagated` policy, missing/unreliable alternatives, degenerate geometry, coordinate mismatch, upstream dependency failures), and Stage 2 `ObservationEnvelope` evaluation (`evaluate_envelope`).
+  - Added external plugin interface `MetricPlugin` and `apply_metric_plugins` (`movement_core.plugins`), runnable example (`examples/metric_registry_plugin_example.py`), and tests (`tests/unit/test_metric_registry.py`, `tests/unit/test_library_only.py`).
+  - **Rollback note:** Stage 8 lives cleanly in additive modules `movement_core.metrics` and `movement_core.plugins`; direct calls to `movement_core.geometry` remain unchanged.
+
 - **Stage 4 Optional MediaPipe & Vision Provider Interfaces (`movement_core.pose`, `movement_core.vision`):**
   - Added optional `[project.optional-dependencies] mediapipe = ["mediapipe>=0.10.14,<0.11"]` extra while keeping `numpy>=2.0,<3` as the sole base requirement (no OpenCV or PyTorch dependency).
   - Added provider-neutral pose contracts (`PoseProvider`, `PoseProviderConfig`, `MissingOptionalDependencyError`), pinned MediaPipe landmark mappings/manifest (`MEDIAPIPE_COMPAT_19_INDICES`, `MEDIAPIPE_FULL_33_INDICES`, `COMPAT_19_SKELETON_CONNECTIONS`, `MEDIAPIPE_MODEL_MANIFEST`, `verify_model_file`), factory dispatch (`create_pose_provider`, `list_pose_providers`), and lazy session-scoped `MediaPipePoseProvider` supporting raw BGR/RGB uint8 frames, monotonic VIDEO/IMAGE inference, `FrameObservation`, and Stage 2 `ObservationEnvelope` emission.
