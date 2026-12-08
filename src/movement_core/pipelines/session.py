@@ -74,11 +74,9 @@ class AnalysisSession:
         self._provider = provider
         self._initial_anchors = tuple(anchors)
         if self._config.tracking_config is not None:
-            # Validate initial anchors (contradictions and cap) eagerly at construction.
-            SessionTracker(
-                self._config.session_id,
-                self._config.tracking_config,
-                anchors=self._initial_anchors,
+            SessionTracker.validate_anchors(
+                self._initial_anchors,
+                max_history_frames=self._config.tracking_config.max_history_frames,
             )
             self._tracker: SessionTracker | None = SessionTracker(
                 self._config.session_id,
@@ -271,7 +269,14 @@ class AnalysisSession:
         ] = []
 
         unlabelled_indices: list[int] = []
+        pending_after_frame: list[TrackAnchor] | None = None
         if self._tracker is not None:
+            t_cfg = self._config.tracking_config
+            assert t_cfg is not None
+            validated_anchors = SessionTracker.validate_anchors(
+                [*self._pending_session_anchors, *list(anchors)],
+                max_history_frames=t_cfg.max_history_frames,
+            )
             if policy in ("ignore", "reassociate"):
                 unlabelled_indices = list(range(len(valid.persons)))
             else:
@@ -296,36 +301,25 @@ class AnalysisSession:
                     else:
                         unlabelled_indices.append(idx)
 
+            due_anchors: list[TrackAnchor] = []
+            future_anchors: list[TrackAnchor] = []
+            was_ts_reset = (
+                self._last_timestamp is not None and timestamp <= self._last_timestamp
+            )
+            for anc in validated_anchors:
+                if anc.frame_index is not None:
+                    if anc.frame_index == self._frame_index:
+                        due_anchors.append(anc)
+                    elif anc.frame_index > self._frame_index:
+                        future_anchors.append(anc)
+                else:
+                    if abs(anc.timestamp - timestamp) <= 0.15:
+                        due_anchors.append(anc)
+                    elif was_ts_reset or anc.timestamp >= timestamp - 0.15:
+                        future_anchors.append(anc)
+
             has_tracker_tracks = any(k[0] == "tracker" for k in self._active_track_keys)
             if unlabelled_indices or has_tracker_tracks or not items:
-                combined_anchors = [*self._pending_session_anchors, *list(anchors)]
-                t_cfg = self._config.tracking_config
-                assert t_cfg is not None
-                cap = (
-                    max(64, t_cfg.max_history_frames)
-                    if t_cfg.max_history_frames is not None
-                    else None
-                )
-                if cap is not None and len(combined_anchors) > cap:
-                    raise ValueError(f"Pending anchors exceed configured cap ({cap})")
-
-                due_anchors: list[TrackAnchor] = []
-                future_anchors: list[TrackAnchor] = []
-                was_ts_reset = (
-                    self._last_timestamp is not None and timestamp <= self._last_timestamp
-                )
-                for anc in combined_anchors:
-                    if anc.frame_index is not None:
-                        if anc.frame_index == self._frame_index:
-                            due_anchors.append(anc)
-                        elif anc.frame_index > self._frame_index:
-                            future_anchors.append(anc)
-                    else:
-                        if abs(anc.timestamp - timestamp) <= 0.15:
-                            due_anchors.append(anc)
-                        elif was_ts_reset or anc.timestamp >= timestamp - 0.15:
-                            future_anchors.append(anc)
-
                 # Remap all due pose_index anchors (both constructor and per-call) identically.
                 if len(unlabelled_indices) != len(valid.persons):
                     idx_map = {orig_i: sub_i for sub_i, orig_i in enumerate(unlabelled_indices)}
@@ -369,7 +363,6 @@ class AnalysisSession:
                         and (was_ts_reset or anc.timestamp >= timestamp - 0.15)
                     ):
                         future_anchors.append(anc)
-                self._pending_session_anchors = future_anchors
                 for t_obs in tracked.tracks:
                     orig_idx = unlabelled_indices[t_obs.detection_index]
                     explicit_orig = (
@@ -388,6 +381,14 @@ class AnalysisSession:
                             explicit_orig,
                         )
                     )
+            else:
+                # No unlabelled poses to bind on this external frame; keep window-valid due anchors.
+                for anc in due_anchors:
+                    if anc.frame_index is None and (
+                        was_ts_reset or anc.timestamp >= timestamp - 0.15
+                    ):
+                        future_anchors.append(anc)
+            pending_after_frame = future_anchors
         else:
             for idx, person in enumerate(valid.persons):
                 orig = normalize_pose_origin(person.pose_origin)
@@ -504,6 +505,8 @@ class AnalysisSession:
                 )
             )
 
+        if pending_after_frame is not None:
+            self._pending_session_anchors = pending_after_frame
         self._active_track_keys = observed_track_keys
         self._last_timestamp = timestamp
         frame_result = FrameAnalysisResult(

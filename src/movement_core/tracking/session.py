@@ -202,19 +202,28 @@ class SessionTracker:
         self._diagnostics: deque[dict[str, Any]] = deque(maxlen=hist_cap)
         self._traces: deque[AssignmentTrace] = deque(maxlen=hist_cap)
 
+    @staticmethod
+    def validate_anchors(
+        anchors: Iterable[TrackAnchor],
+        *,
+        max_history_frames: int | None = 4096,
+    ) -> list[TrackAnchor]:
+        """Validate anchor ordering, target consistency, and finite-history cap."""
+        items = list(anchors)
+        cap = max(64, max_history_frames) if max_history_frames is not None else None
+        if cap is not None and len(items) > cap:
+            raise ValueError(f"Pending anchors exceed configured cap ({cap})")
+        return _validate_anchors(items)
+
     def add_anchors(self, anchors: Iterable[TrackAnchor]) -> None:
         """Append, validate, and cap pending manual anchors for upcoming frames."""
         incoming = list(anchors)
         if not incoming:
             return
-        cap = (
-            max(64, self.config.max_history_frames)
-            if self.config.max_history_frames is not None
-            else None
+        self._pending_anchors = self.validate_anchors(
+            [*self._pending_anchors, *incoming],
+            max_history_frames=self.config.max_history_frames,
         )
-        if cap is not None and len(self._pending_anchors) + len(incoming) > cap:
-            raise ValueError(f"Pending anchors exceed configured cap ({cap})")
-        self._pending_anchors = _validate_anchors([*self._pending_anchors, *incoming])
 
     @property
     def terminated_track_ids(self) -> tuple[str, ...]:
@@ -356,14 +365,10 @@ class SessionTracker:
 
         incoming_anchors = list(anchors)
         if incoming_anchors:
-            cap = (
-                max(64, cfg.max_history_frames)
-                if cfg.max_history_frames is not None
-                else None
+            self.validate_anchors(
+                [*self._pending_anchors, *incoming_anchors],
+                max_history_frames=cfg.max_history_frames,
             )
-            if cap is not None and len(self._pending_anchors) + len(incoming_anchors) > cap:
-                raise ValueError(f"Pending anchors exceed configured cap ({cap})")
-            _validate_anchors([*self._pending_anchors, *incoming_anchors])
             all_frame_anchors: list[TrackAnchor] = [
                 *self._pending_anchors,
                 *_validate_anchors(incoming_anchors),

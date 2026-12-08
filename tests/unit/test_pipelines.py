@@ -455,3 +455,26 @@ def test_policy_routing_namespace_isolation_non_pulling_cancel_and_loss_lru() ->
     assert r_p2_ctor == r_p2_call
     assert [tr.slot for tr in r_p2_ctor.tracks] == [None, "B", "A"]
     assert r_p2_ctor.tracks[2].identity.method == "manual_anchor"
+
+    # F-10: Contradictory future anchor is rejected eagerly at submission and retry recovers cleanly.
+    ctor_f1 = TrackAnchor(slot="A", timestamp=0.2, frame_index=1, pose_index=0)
+    conflict_f1 = TrackAnchor(slot="A", timestamp=0.2, frame_index=1, pose_index=1)
+    f10_sess = AnalysisSession(mix3_cfg, anchors=[ctor_f1])
+    f10_frame0 = FrameObservation(0.0, 640, 480, [_pose(0.25), _pose(0.75)])
+    f10_frame1 = FrameObservation(0.2, 640, 480, [_pose(0.26), _pose(0.74)])
+    with pytest.raises(ValueError, match="Contradictory anchors"):
+        f10_sess.process_observation(f10_frame0, anchors=[conflict_f1])
+    assert f10_sess.history == ()
+
+    f10_r0 = f10_sess.process_observation(f10_frame0)
+    assert f10_r0.frame_index == 0
+    f10_r1 = f10_sess.process_observation(f10_frame1)
+    assert f10_r1.frame_index == 1
+    assert f10_r1.tracks[0].slot == "A"
+    assert f10_r1.tracks[0].identity.method == "manual_anchor"
+
+    # Also reject conflicting future anchor on an external-only frame before mutating session state.
+    ext_only_sess = AnalysisSession(mix3_cfg, anchors=[ctor_f1])
+    with pytest.raises(ValueError, match="Contradictory anchors"):
+        ext_only_sess.process_observation(reassoc_env, anchors=[conflict_f1])
+    assert ext_only_sess.history == ()
