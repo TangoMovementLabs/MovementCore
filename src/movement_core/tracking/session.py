@@ -186,7 +186,8 @@ class SessionTracker:
             raise ValueError("SessionTracker.session_id must be a non-empty string")
         self.session_id = session_id
         self.config = config or TrackingConfig()
-        self._pending_anchors = _validate_anchors(list(anchors))
+        self._pending_anchors: list[TrackAnchor] = []
+        self.add_anchors(anchors)
 
         self._next_track_seq = 1
         self._active_tracks: dict[str, _TrackState] = {}
@@ -343,6 +344,8 @@ class SessionTracker:
         width: int,
         height: int,
         candidates: Sequence[TrackCandidate],
+        *,
+        anchors: Iterable[TrackAnchor] = (),
     ) -> TrackedFrame:
         """Process pre-extracted, deduplicated candidates for one video frame."""
         t = float(timestamp)
@@ -351,11 +354,28 @@ class SessionTracker:
         frame_diags: list[dict[str, Any]] = []
         rejection_reasons: list[str] = []
 
+        incoming_anchors = list(anchors)
+        if incoming_anchors:
+            cap = (
+                max(64, cfg.max_history_frames)
+                if cfg.max_history_frames is not None
+                else None
+            )
+            if cap is not None and len(self._pending_anchors) + len(incoming_anchors) > cap:
+                raise ValueError(f"Pending anchors exceed configured cap ({cap})")
+            _validate_anchors([*self._pending_anchors, *incoming_anchors])
+            all_frame_anchors: list[TrackAnchor] = [
+                *self._pending_anchors,
+                *_validate_anchors(incoming_anchors),
+            ]
+        else:
+            all_frame_anchors = list(self._pending_anchors)
+
         # Resolve and validate explicit anchors before mutating any session timing, cut, or track state.
         matched_anchors: list[tuple[int, TrackAnchor, TrackCandidate]] = []
         claimed_by_det: dict[int, TrackAnchor] = {}
         claimed_by_slot: dict[str, int] = {}
-        for idx_a, anc in enumerate(self._pending_anchors):
+        for idx_a, anc in enumerate(all_frame_anchors):
             matches_frame = (
                 anc.frame_index == frame_index
                 if anc.frame_index is not None
@@ -446,6 +466,7 @@ class SessionTracker:
             consumed_idx.add(idx_a)
             if anc.slot not in anchored_by_slot:
                 anchored_by_slot[anc.slot] = matched
+        pending_count = len(self._pending_anchors)
         self._pending_anchors = [
             anc
             for idx_a, anc in enumerate(self._pending_anchors)
@@ -457,6 +478,15 @@ class SessionTracker:
                 and anc.timestamp < t - 0.15
             )
         ]
+        # Keep unconsumed ephemeral per-call anchors only while valid in future/tolerance window.
+        for idx_off, anc in enumerate(all_frame_anchors[pending_count:], start=pending_count):
+            if idx_off in consumed_idx:
+                continue
+            if anc.frame_index is not None and anc.frame_index <= frame_index:
+                continue
+            if not was_ts_reset and anc.frame_index is None and anc.timestamp < t - 0.15:
+                continue
+            self._pending_anchors.append(anc)
 
         used_indices: set[int] = set()
         tracks_out: list[TrackedObservation] = []
@@ -797,6 +827,7 @@ class SessionTracker:
         observation: FrameObservation,
         *,
         analysis_region: Mapping[str, float] | None = None,
+        anchors: Iterable[TrackAnchor] = (),
     ) -> TrackedFrame:
         """Filter, deduplicate, and track poses from a ``FrameObservation``."""
         cands = filter_and_deduplicate_poses(
@@ -812,6 +843,7 @@ class SessionTracker:
             observation.width,
             observation.height,
             cands,
+            anchors=anchors,
         )
 
     def result(self) -> TrackingResult:

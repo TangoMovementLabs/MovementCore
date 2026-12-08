@@ -419,3 +419,39 @@ def test_policy_routing_namespace_isolation_non_pulling_cancel_and_loss_lru() ->
     second = lru_sess.process_observation(new_env)
     assert second.lost_track_ids == ("old",)
     assert lru_sess.events("old")[-1].end_reason == "tracking_lost"
+
+    # F-09: Constructor, reset(), and per-call pose_index anchors bind identically on mixed frames.
+    mixed_3_env = ObservationEnvelope(
+        session_id="mix3",
+        timestamp_ms=0,
+        source=src,
+        persons=(
+            PersonObservation(landmarks=_pose(0.15), track_id="external-0", identity=ext_id),
+            PersonObservation(landmarks=_pose(0.50), track_id=None),
+            PersonObservation(landmarks=_pose(0.85), track_id=None),
+        ),
+    )
+    mix3_cfg = PipelineConfig(
+        session_id="mix3",
+        metric_config=MetricExecutionConfig(requested_metrics=("head_forward",)),
+        tracking_config=TrackingConfig(),
+        tracking_policy="validate_and_preserve",
+    )
+    anchor_p1 = TrackAnchor(slot="A", timestamp=0.0, frame_index=0, pose_index=1)
+    ctor_sess = AnalysisSession(mix3_cfg, anchors=[anchor_p1])
+    res_ctor = ctor_sess.process_observation(mixed_3_env)
+    res_call = AnalysisSession(mix3_cfg).process_observation(mixed_3_env, anchors=[anchor_p1])
+    ctor_sess.reset()
+    res_reset = ctor_sess.process_observation(mixed_3_env)
+
+    for res_check in (res_ctor, res_call, res_reset):
+        assert [tr.track_id for tr in res_check.tracks] == ["external-0", "t001", "t002"]
+        assert [tr.slot for tr in res_check.tracks] == [None, "A", "B"]
+        assert res_check.tracks[1].identity.method == "manual_anchor"
+
+    anchor_p2 = TrackAnchor(slot="A", timestamp=0.0, frame_index=0, pose_index=2)
+    r_p2_ctor = AnalysisSession(mix3_cfg, anchors=[anchor_p2]).process_observation(mixed_3_env)
+    r_p2_call = AnalysisSession(mix3_cfg).process_observation(mixed_3_env, anchors=[anchor_p2])
+    assert r_p2_ctor == r_p2_call
+    assert [tr.slot for tr in r_p2_ctor.tracks] == [None, "B", "A"]
+    assert r_p2_ctor.tracks[2].identity.method == "manual_anchor"
