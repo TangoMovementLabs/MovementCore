@@ -10,13 +10,19 @@ from pathlib import Path
 from typing import Any
 
 from movement_core import (
+    AnalysisSession,
     FrameObservation,
     Landmark,
     MetricExecutionConfig,
+    PipelineConfig,
     SessionTracker,
+    TemporalConfig,
+    TemporalThreshold,
+    TrackingConfig,
     calculate,
     create_default_registry,
     envelope_to_frame_observation,
+    estimate_baseline,
     ingest_observation,
     pixel,
     torso_axis_alignment,
@@ -149,3 +155,44 @@ def test_concurrent_metric_registries_remain_isolated() -> None:
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(run_metrics, [0.30, 0.70, 0.30, 0.70]))
     assert results == [seq1, seq2, seq1, seq2]
+
+
+def test_concurrent_analysis_sessions_remain_isolated() -> None:
+    def _pose_at(cx: float) -> dict[str, Landmark]:
+        return {
+            "left_ear": Landmark(cx + 0.05, 0.18, 0.98, 0.98),
+            "left_shoulder": Landmark(cx - 0.04, 0.34, 0.98, 0.98),
+            "right_shoulder": Landmark(cx + 0.04, 0.34, 0.98, 0.98),
+            "left_hip": Landmark(cx - 0.03, 0.62, 0.98, 0.98),
+            "right_hip": Landmark(cx + 0.03, 0.62, 0.98, 0.98),
+        }
+
+    def run_pipeline(sid: str, cx: float) -> tuple[str, list[str], float]:
+        est = estimate_baseline(
+            "head_forward", [(i * 0.25, 0.0) for i in range(13)], start_timestamp=0.0
+        )
+        cfg = PipelineConfig(
+            session_id=sid,
+            metric_config=MetricExecutionConfig(requested_metrics=("head_forward",)),
+            tracking_config=TrackingConfig(),
+            temporal_configs={"head_forward": TemporalConfig(entry_duration_seconds=0.1)},
+            temporal_thresholds={"head_forward": TemporalThreshold(entry=0.05, clear=0.02)},
+            temporal_baselines={"head_forward": est.baseline},
+        )
+        with AnalysisSession(cfg) as sess:
+            frames = [FrameObservation(i * 0.2, 640, 480, [_pose_at(cx)]) for i in range(4)]
+            out = list(sess.process_sequence(frames))
+            states = [fr.tracks[0].temporal["head_forward"].state for fr in out]
+            val = float(out[-1].tracks[0].temporal["head_forward"].smoothed or 0.0)
+            return sid, states, round(val, 9)
+
+    s1 = run_pipeline("pipe-a", 0.30)
+    s2 = run_pipeline("pipe-b", 0.70)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(
+            pool.map(
+                lambda args: run_pipeline(*args),
+                [("pipe-a", 0.30), ("pipe-b", 0.70), ("pipe-a", 0.30), ("pipe-b", 0.70)],
+            )
+        )
+    assert results == [s1, s2, s1, s2]

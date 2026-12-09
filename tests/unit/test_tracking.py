@@ -310,3 +310,26 @@ def test_live_session_history_and_scale_window_are_bounded() -> None:
     assert len(res.traces) == 6
     for st in tr._active_tracks.values():
         assert len(st.scale_history) <= 4
+
+    # F-08: Consumed and obsolete runtime anchors are pruned rather than retained indefinitely,
+    # and constructor + add_anchors() enforce identical pending-anchor caps.
+    pruned_tr = SessionTracker("pruned-anchors")
+    for idx in range(15):
+        pruned_tr.add_anchors([TrackAnchor(slot="A", timestamp=idx * 0.1, frame_index=idx, pose_index=0)])
+        pruned_tr.process_observation(
+            idx, FrameObservation(idx * 0.1, 640, 480, [_pose(0.25), _pose(0.75)])
+        )
+    assert pruned_tr._pending_anchors == []
+
+    future_65 = [
+        TrackAnchor(slot="A", timestamp=(idx + 1) * 0.1, frame_index=idx + 1, pose_index=0)
+        for idx in range(65)
+    ]
+    with pytest.raises(ValueError, match="exceed configured cap"):
+        SessionTracker("cap-ctor", config=TrackingConfig(max_history_frames=6), anchors=future_65)
+    assert len(
+        SessionTracker("ok-64", config=TrackingConfig(max_history_frames=6), anchors=future_65[:64])._pending_anchors
+    ) == 64
+    assert len(
+        SessionTracker("batch-unlimited", config=TrackingConfig(max_history_frames=None), anchors=future_65)._pending_anchors
+    ) == 65

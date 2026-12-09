@@ -8,6 +8,14 @@ The format is based on Keep a Changelog.
 
 ### Added
 
+- **Stage 9A Session Isolation, Calibration, Temporal Processing & Unified Pipelines (`movement_core.temporal`, `movement_core.calibration`, `movement_core.pipelines`):**
+  - Added causal and offline bidirectional (forward-then-backward) exponential smoothing (`exponential_smooth_step`, `smooth_series_causal`, `smooth_series_batch`) with irregular-timestamp checks, gap resets, and angular wrapping via `wrapped()` (noting that bidirectional batch smoothing is acausal within segments and subject to finite-segment endpoint and irregular-sampling asymmetry, not exact time-reversible zero-phase), plus instance-scoped `TemporalEvaluator` (`TemporalConfig`, `TemporalThreshold`, `TemporalEvent`, `TemporalSample`).
+  - Added generic robust baseline & passage statistics (`TimeInterval`, `BaselineConfig`, `BaselineEstimate`, `IntervalSummary`, `RepeatabilityResult`, `estimate_baseline`, `summarize_intervals`, `check_repeatability`) with circular anchor unwrapping.
+  - Added `AnalysisSession` (`PipelineConfig`, `TrackAnalysisResult`, `FrameAnalysisResult`) uniting `PoseProvider` raw-frame inference (`process_frame`), external landmark observations (`process_observation`), streaming iteration (`process_sequence`), `SessionTracker`, `MetricRegistry`, and bounded per-track temporal evaluators with explicit tracking loss (`lost_track_ids`), `display_interpolated` separation, cancellation, and deterministic `reset()` / `close()`.
+  - Added `SessionTracker.add_anchors()` for runtime manual anchor insertion without disturbing consumed anchor indices.
+  - Added runnable example (`examples/session_pipeline_example.py`), unit & concurrent isolation tests (`tests/unit/test_temporal.py`, `tests/unit/test_calibration.py`, `tests/unit/test_pipelines.py`, `tests/unit/test_library_only.py`), and migration notes ([docs/migration-stage9a.md](docs/migration-stage9a.md)).
+  - **Rollback note:** Stage 9A additions live in additive modules `movement_core.temporal`, `movement_core.calibration`, and `movement_core.pipelines` plus `SessionTracker.add_anchors()`; prior Stage 1–4 and Stage 8 callers remain unaffected.
+
 - **Stage 8 Configurable Metric Registry & Deterministic Execution (`movement_core.metrics`, `movement_core.plugins`):**
   - Added `MetricRegistry`, `MetricDefinition`, `MetricValue`, `MetricEvaluationContext`, `MetricExecutionConfig`, `MetricExecutionPlan`, `MetricExecutionResult`, `MetricValidityPolicy`, and typed registry/cycle errors (`MetricRegistryError`, `UnknownMetricError`, `MetricDependencyCycleError`).
   - Registered built-in metrics via `create_default_registry()` (`head_forward`, `head_inclination`, `trunk_inclination` sharing single-execution intermediate `"sagittal_posture_bundle"`, plus `torso_axis_tilt` and generic `knee_flexion`).

@@ -92,6 +92,14 @@ Stage 8 adds `movement_core.metrics` and `movement_core.plugins` for declarative
 - **Policy & quality guarantees:** `display_interpolated` poses and individual `display_interpolated` landmarks in mixed-origin poses are excluded from measurement (`"display_only_pose_not_measurable"`), `propagated` poses/landmarks require explicit `allow_propagated=True`, optional `MetricValidityPolicy.min_torso_pixels` floors are enforced before compute invocation (`"torso_below_min_pixels"`), and missing/unreliable alternative landmark sets or degenerate geometry emit explicit `QualityResult(False, reason=...)` values.
 - **Domain plugins (`MetricPlugin`):** External plugins register custom domain metrics onto session-owned `MetricRegistry` instances via `apply_metric_plugins()`, preserving the strict boundary that `MovementCore` never imports downstream applications.
 
-## 8. Non-Claims
+## 8. Stage 9A Temporal, Calibration & Session Pipelines
+
+Stage 9A adds `movement_core.temporal`, `movement_core.calibration`, and `movement_core.pipelines`:
+
+- **Causal vs batch semantics (`movement_core.temporal`):** `TemporalEvaluator` and `smooth_series_causal()` strictly consume only current and past samples with finite strictly increasing timestamps, gap resets beyond `max_gap_seconds`, angle wrapping via `wrapped()`, and mandatory bounded `TemporalEvent` storage (`max_events >= 1`). `smooth_series_batch()` applies bidirectional (forward-then-backward) exponential smoothing per contiguous valid segment (acausal within segments, subject to finite-segment endpoint and irregular-timestamp asymmetry rather than exact time-reversible zero-phase).
+- **Generic calibration & repeatability (`movement_core.calibration`):** `estimate_baseline()`, `summarize_intervals()`, and `check_repeatability()` compute distribution quantiles, continuous coverage, circular anchor-unwrapped angular medians/MAD, and four-hold repeatability checks while keeping domain profiles and persistence outside Core.
+- **Session isolation & parity (`AnalysisSession`):** Each session owns independent history (`max_history`), LRU-bounded per-track evaluators (`max_track_evaluators`), `MetricRegistry`, pre-resolved `MetricExecutionPlan`, and optional `SessionTracker`. Raw-frame (`process_frame`) and external landmark (`process_observation`) entry points share the identical execution core, separate `display_interpolated` poses from measured temporal state (`"UNKNOWN"`), surface explicit `lost_track_ids`, and guarantee deterministic `reset()`, cooperative `cancel()`, and idempotent `close()`.
+
+## 9. Non-Claims
 
 Outputs from `MovementCore` are experimental/informational geometric signals only and do not constitute clinical, medical, diagnostic, or artistic quality claims.
