@@ -22,7 +22,7 @@ from movement_core import (
 
 
 def test_public_exports_and_version() -> None:
-    assert movement_core.__version__ == "0.1.0"
+    assert movement_core.__version__ == "0.2.0"
     assert CONTRACT_VERSION == "1.0"
     for symbol in movement_core.__all__:
         assert hasattr(movement_core, symbol)

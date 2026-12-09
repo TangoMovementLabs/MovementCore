@@ -1,6 +1,6 @@
 # MovementCore
 
-> **Status:** `0.1.0` — active `contracts`, `quality`, `geometry`, `tracking`, `pose` (optional `[mediapipe]`), `vision` (protocol contracts), `metrics` (configurable DAG registry), `plugins`, `calibration`, `temporal`, and `pipelines` (`AnalysisSession`); remaining subpackages (`events`, `episodes`, `visualisation`) are scaffolded placeholders *(conditional Stages 5–7 remain deferred pending authorised annotated video recordings)*.
+> **Status:** `0.2.0` — active `contracts`, `quality`, `geometry`, `tracking`, `pose` (optional `[mediapipe]`), `vision` (protocol contracts), `metrics` (configurable DAG registry), `plugins`, `calibration`, `temporal`, and `pipelines` (`AnalysisSession`); remaining subpackages (`events`, `episodes`, `visualisation`) are scaffolded placeholders *(conditional Stages 5–7 remain deferred pending authorised annotated video recordings)*.
 
 Open-source, UI-independent movement analysis SDK providing standardised movement data contracts, landmark quality gates, pure 2D geometry primitives, session-scoped persistent identity tracking, configurable metric execution, and optional pose/vision/plugin interfaces.
 
@@ -14,7 +14,7 @@ Open-source, UI-independent movement analysis SDK providing standardised movemen
 
 See [docs/architecture.md](docs/architecture.md) and [docs/contracts.md](docs/contracts.md) for boundary and contract details.
 
-## Public API (`0.1.0`)
+## Public API (`0.2.0`)
 
 - **Contracts (`movement_core.contracts`):** `CONTRACT_VERSION`, `PoseOrigin`, `VALID_POSE_ORIGINS`, `normalize_pose_origin`, `Landmark`, `infer_pose_origin`, `tag_pose_origin`, `FrameObservation`, `QualityResult`
 - **Quality (`movement_core.quality`):** `reliable`
@@ -34,19 +34,19 @@ See [docs/architecture.md](docs/architecture.md) and [docs/contracts.md](docs/co
 src/movement_core/
   __init__.py                # Public SDK exports and __version__
   py.typed                   # PEP 561 type marker
-  contracts/                 # Active in 0.1.0
-  quality/                   # Active in 0.1.0
-  geometry/                  # Active in 0.1.0
-  pose/                      # Active in 0.1.0 (Stage 4 optional MediaPipe provider)
-  vision/                    # Active in 0.1.0 (Stage 4 detection/segmentation/appearance protocols)
-  calibration/               # Active in 0.1.0 (Stage 9A baseline and interval statistics)
-  tracking/                  # Active in 0.1.0 (Stage 3 persistent identity)
-  temporal/                  # Active in 0.1.0 (Stage 9A causal/batch filtering & hysteresis)
-  metrics/                   # Active in 0.1.0 (Stage 8 metric registry and DAG execution)
-  plugins/                   # Active in 0.1.0 (Stage 8 MetricPlugin protocol)
+  contracts/                 # Active in 0.2.0
+  quality/                   # Active in 0.2.0
+  geometry/                  # Active in 0.2.0
+  pose/                      # Active in 0.2.0 (Stage 4 optional MediaPipe provider)
+  vision/                    # Active in 0.2.0 (Stage 4 detection/segmentation/appearance protocols)
+  calibration/               # Active in 0.2.0 (Stage 9A baseline and interval statistics)
+  tracking/                  # Active in 0.2.0 (Stage 3 persistent identity)
+  temporal/                  # Active in 0.2.0 (Stage 9A causal/batch filtering & hysteresis)
+  metrics/                   # Active in 0.2.0 (Stage 8 metric registry and DAG execution)
+  plugins/                   # Active in 0.2.0 (Stage 8 MetricPlugin protocol)
   events/                    # Scaffold placeholder
   episodes/                  # Scaffold placeholder
-  pipelines/                 # Active in 0.1.0 (Stage 9A AnalysisSession pipeline)
+  pipelines/                 # Active in 0.2.0 (Stage 9A AnalysisSession pipeline)
   visualisation/             # Scaffold placeholder
 examples/                    # Runnable offline metric registry, plugin, and pipeline examples
 benchmarks/
