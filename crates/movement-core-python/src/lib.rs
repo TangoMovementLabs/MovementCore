@@ -1,0 +1,97 @@
+//! PyO3 native extension (`movement_core._native`) for MovementCore (`MC-RUST-001` Stage R1).
+
+use movement_core::{
+    CONTRACT_VERSION, ENGINE_BACKEND, Landmark, PoseOrigin, VERSION, normalize_pose_origin, pixel,
+    wrapped,
+};
+use pyo3::prelude::*;
+
+/// Immutable native landmark DTO smoke class exposed from Rust.
+#[pyclass(frozen, get_all)]
+#[derive(Debug, Clone)]
+pub struct NativeLandmark {
+    pub x: f64,
+    pub y: f64,
+    pub visibility: Option<f64>,
+    pub presence: Option<f64>,
+    pub z: Option<f64>,
+    pub origin: String,
+}
+
+#[pymethods]
+impl NativeLandmark {
+    #[new]
+    #[pyo3(signature = (x, y, visibility=None, presence=None, z=None, origin="detected"))]
+    fn new(
+        x: f64,
+        y: f64,
+        visibility: Option<f64>,
+        presence: Option<f64>,
+        z: Option<f64>,
+        origin: &str,
+    ) -> Self {
+        let normalized = normalize_pose_origin(Some(origin), PoseOrigin::Detected);
+        Self {
+            x,
+            y,
+            visibility,
+            presence,
+            z,
+            origin: normalized.as_str().to_owned(),
+        }
+    }
+
+    fn pixel_xy(&self, width: i64, height: i64) -> (f64, f64) {
+        let lm = Landmark::new(
+            self.x,
+            self.y,
+            self.visibility,
+            self.presence,
+            self.z,
+            normalize_pose_origin(Some(&self.origin), PoseOrigin::Detected),
+        );
+        let [px, py] = pixel(&lm, width, height);
+        (px, py)
+    }
+}
+
+/// Convert normalized `(x, y)` into y-up pixel coordinates `(x * width, -y * height)`.
+#[pyfunction]
+fn pixel_xy(x: f64, y: f64, width: i64, height: i64) -> (f64, f64) {
+    let lm = Landmark::new(x, y, None, None, None, PoseOrigin::Detected);
+    let [px, py] = pixel(&lm, width, height);
+    (px, py)
+}
+
+/// Wrap an angle in degrees into `[-180.0, 180.0)`.
+#[pyfunction]
+fn wrapped_deg(angle: f64) -> f64 {
+    wrapped(angle)
+}
+
+/// Normalize an optional pose provenance string into a canonical `PoseOrigin` string.
+#[pyfunction]
+#[pyo3(signature = (value, default="detected"))]
+fn normalize_pose_origin_str(value: Option<&str>, default: &str) -> String {
+    let fallback = PoseOrigin::parse(default).unwrap_or(PoseOrigin::Detected);
+    normalize_pose_origin(value, fallback).as_str().to_owned()
+}
+
+/// Return diagnostic metadata about the loaded Rust native extension.
+#[pyfunction]
+fn backend_info() -> (&'static str, &'static str, &'static str) {
+    (ENGINE_BACKEND, VERSION, CONTRACT_VERSION)
+}
+
+#[pymodule]
+fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add("ENGINE_BACKEND", ENGINE_BACKEND)?;
+    m.add("NATIVE_VERSION", VERSION)?;
+    m.add("CONTRACT_VERSION", CONTRACT_VERSION)?;
+    m.add_class::<NativeLandmark>()?;
+    m.add_function(wrap_pyfunction!(pixel_xy, m)?)?;
+    m.add_function(wrap_pyfunction!(wrapped_deg, m)?)?;
+    m.add_function(wrap_pyfunction!(normalize_pose_origin_str, m)?)?;
+    m.add_function(wrap_pyfunction!(backend_info, m)?)?;
+    Ok(())
+}

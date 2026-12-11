@@ -183,6 +183,41 @@ jobs:
           print(f"Validated relative Markdown links across {len(tracked)} file(s).")
           PY
 
+  rust-pure-checks:
+    name: rust-pure-checks (no Python)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Activate pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy on pure movement-core crate
+        run: cargo clippy -p movement-core --all-targets --locked -- -D warnings
+
+      - name: Run pure movement-core Rust unit tests
+        run: cargo test -p movement-core --locked
+
+      - name: Verify wasm32-unknown-unknown compilation of pure crate
+        run: cargo check -p movement-core --target wasm32-unknown-unknown --locked
+
+      - name: Verify pure crate dependency tree excludes PyO3
+        run: |
+          set -euo pipefail
+          tree="$(cargo tree -p movement-core --locked)"
+          echo "$tree"
+          if echo "$tree" | grep -qi "pyo3"; then
+            echo "Pure movement-core crate must not depend on pyo3" >&2
+            exit 1
+          fi
+
   python-checks:
     name: python-checks (${{ matrix.os }}, py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
@@ -205,6 +240,9 @@ jobs:
 
       - name: Set up uv
         uses: astral-sh/setup-uv@c7f87aa956e4c323abf06d5dec078e358f6b4d04 # v6.0.0
+
+      - name: Activate pinned Rust toolchain
+        run: rustup show active-toolchain
 
       - name: Sync development dependencies
         run: uv sync --group dev
@@ -242,6 +280,10 @@ jobs:
           with zipfile.ZipFile(wheel) as zf:
               names = zf.namelist()
           assert "movement_core/py.typed" in names, "Missing py.typed in wheel"
+          assert any(
+              n.startswith("movement_core/_native") and n.endswith((".pyd", ".so", ".dylib"))
+              for n in names
+          ), "Missing compiled _native extension in wheel"
           assert any(n.endswith("/licenses/LICENSE") for n in names), "Missing LICENSE in wheel"
           assert any(n.endswith("/licenses/NOTICE") for n in names), "Missing NOTICE in wheel"
           assert not any(n.endswith(".gitkeep") for n in names), "Unexpected .gitkeep in wheel"
@@ -258,7 +300,10 @@ jobs:
                       "import pathlib, sys, movement_core, numpy as np; "
                       "pkg = pathlib.Path(movement_core.__file__).resolve(); "
                       "assert pathlib.Path(sys.argv[1]).resolve() in pkg.parents, pkg; "
+                      "assert movement_core.engine_backend == 'rust'; "
                       "assert movement_core.CONTRACT_VERSION == '1.0'; "
+                      "assert movement_core.NativeLandmark(0.25, 0.75).pixel_xy(640, 480) == (160.0, -360.0); "
+                      "assert movement_core.wrapped(359.0) == -1.0; "
                       "res = movement_core.calculate(np.array([0.0, 60.0]), np.array([0.0, 0.0]), np.array([0.0, -200.0]), 'right'); "
                       "assert res['head_forward'] == 0.0; "
                       "assert {'PySide6', 'cv2', 'mediapipe', 'tango_posture'}.isdisjoint(sys.modules); "

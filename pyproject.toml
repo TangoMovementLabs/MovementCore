@@ -1,6 +1,6 @@
 [build-system]
-requires = ["hatchling>=1.25,<2"]
-build-backend = "hatchling.build"
+requires = ["maturin>=1.8,<2"]
+build-backend = "maturin"
 
 [project]
 name = "movement-core"
@@ -41,28 +41,29 @@ Changelog = "https://github.com/TangoMovementLabs/MovementCore/blob/main/CHANGEL
 
 [dependency-groups]
 dev = [
+    "maturin>=1.8,<2",
     "pytest>=8.0",
     "ruff>=0.11",
     "mypy>=1.15",
 ]
 
-[tool.hatch.build.targets.wheel]
-packages = ["src/movement_core"]
-exclude = ["**/.gitkeep"]
-
-[tool.hatch.build.targets.sdist]
+[tool.maturin]
+manifest-path = "crates/movement-core-python/Cargo.toml"
+python-source = "src"
+module-name = "movement_core._native"
+bindings = "pyo3"
 include = [
-    "/src",
-    "/tests",
-    "/docs",
-    "/schemas",
-    "/LICENSE",
-    "/NOTICE",
-    "/README.md",
-    "/CHANGELOG.md",
-    "/pyproject.toml",
+    { path = "LICENSE", format = ["sdist", "wheel"] },
+    { path = "NOTICE", format = ["sdist", "wheel"] },
+    { path = "tests/**/*", format = "sdist" },
+    { path = "docs/**/*", format = "sdist" },
+    { path = "schemas/**/*", format = "sdist" },
+    { path = "Cargo.toml", format = "sdist" },
+    { path = "Cargo.lock", format = "sdist" },
+    { path = "rust-toolchain.toml", format = "sdist" },
+    { path = "crates/**/*", format = "sdist" },
 ]
-exclude = ["**/.gitkeep"]
+exclude = ["**/.gitkeep", "**/__pycache__/**", "**/*.pyc"]
 
 [tool.ruff]
 line-length = 100

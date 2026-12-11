@@ -1,5 +1,6 @@
 """MovementCore — UI-independent movement analysis SDK."""
 
+from ._backend import NativeLandmark, engine_backend, native_version
 from .calibration import (
     BaselineConfig,
     BaselineEstimate,
@@ -191,6 +192,7 @@ __all__ = [
     "MetricValue",
     "MissingOptionalDependencyError",
     "ModelVariant",
+    "NativeLandmark",
     "ObservationEnvelope",
     "ObservationSequence",
     "ObservationSource",
@@ -232,6 +234,7 @@ __all__ = [
     "check_repeatability",
     "create_default_registry",
     "create_pose_provider",
+    "engine_backend",
     "envelope_to_frame_observation",
     "estimate_baseline",
     "exponential_smooth_step",
@@ -243,6 +246,7 @@ __all__ = [
     "ingest_observation",
     "ingest_sequence",
     "list_pose_providers",
+    "native_version",
     "normalize_pose_origin",
     "observation_from_dict",
     "observation_from_json",

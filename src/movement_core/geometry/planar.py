@@ -10,18 +10,22 @@ from collections.abc import Mapping
 
 import numpy as np
 
+from movement_core._backend import load_native
 from movement_core.contracts import Landmark
 from movement_core.quality import reliable
+
+_NATIVE = load_native()
 
 
 def pixel(p: Landmark, width: int, height: int) -> np.ndarray:
     """Map normalized image landmark ``p`` to y-up pixel coordinates ``(x * width, -y * height)``."""
-    return np.array([p.x * width, -p.y * height], dtype=float)
+    px, py = _NATIVE.pixel_xy(float(p.x), float(p.y), int(width), int(height))
+    return np.array([px, py], dtype=float)
 
 
 def wrapped(angle: float) -> float:
     """Normalize ``angle`` in degrees into the half-open interval ``[-180, 180)``."""
-    return (angle + 180) % 360 - 180
+    return float(_NATIVE.wrapped_deg(float(angle)))
 
 
 def calculate(
