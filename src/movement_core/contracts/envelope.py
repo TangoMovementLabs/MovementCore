@@ -107,7 +107,7 @@ def seconds_to_timestamp_ms(seconds: float) -> int:
         raise ContractValidationError("timestamp_seconds must be a finite number")
     try:
         return int(_NATIVE.seconds_to_ms(float(seconds)))
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         raise ContractValidationError(str(exc)) from exc
 
 
@@ -122,6 +122,7 @@ def timestamp_ms_to_seconds(timestamp_ms: int) -> float:
 
 
 _MAX_JSON_BRIDGE_DEPTH = 64
+_MAX_JSON_BRIDGE_NODES = 200_000
 
 
 def _check_json_safe(
@@ -130,8 +131,15 @@ def _check_json_safe(
     *,
     depth: int = 0,
     seen: set[int] | None = None,
+    budget: list[int] | None = None,
 ) -> Any:
-    """Verify Python-only types, nesting depth, and cycles before the JSON bridge."""
+    """Verify Python-only types, nesting depth, cycles, and node budget before the JSON bridge."""
+    counter = budget if budget is not None else [0]
+    counter[0] += 1
+    if counter[0] > _MAX_JSON_BRIDGE_NODES:
+        raise ContractValidationError(
+            f"{path} exceeds maximum JSON node budget ({_MAX_JSON_BRIDGE_NODES})"
+        )
     if depth > _MAX_JSON_BRIDGE_DEPTH:
         raise ContractValidationError(
             f"{path} exceeds maximum nesting depth ({_MAX_JSON_BRIDGE_DEPTH})"
@@ -152,7 +160,9 @@ def _check_json_safe(
         active.add(obj_id)
         try:
             return [
-                _check_json_safe(item, f"{path}[{i}]", depth=depth + 1, seen=active)
+                _check_json_safe(
+                    item, f"{path}[{i}]", depth=depth + 1, seen=active, budget=counter
+                )
                 for i, item in enumerate(value)
             ]
         finally:
@@ -168,7 +178,9 @@ def _check_json_safe(
             for k, v in value.items():
                 if not isinstance(k, str):
                     raise ContractValidationError(f"{path} keys must be strings")
-                out[k] = _check_json_safe(v, f"{path}.{k}", depth=depth + 1, seen=active)
+                out[k] = _check_json_safe(
+                    v, f"{path}.{k}", depth=depth + 1, seen=active, budget=counter
+                )
             return out
         finally:
             active.discard(obj_id)

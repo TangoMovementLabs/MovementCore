@@ -285,6 +285,12 @@ fn frame_json_to_envelope_json(
     coordinate_system: &str,
     calibration_ref: Option<&str>,
 ) -> PyResult<String> {
+    if payload.len() > movement_core::contracts::MAX_JSON_BYTES {
+        return Err(PyValueError::new_err(format!(
+            "FrameObservation JSON exceeds maximum size ({} bytes)",
+            movement_core::contracts::MAX_JSON_BYTES
+        )));
+    }
     let cs = CoordinateSystem::parse(coordinate_system).ok_or_else(|| {
         PyValueError::new_err(format!(
             "frame_observation_to_envelope only supports coordinate_system='image_normalized' (got {coordinate_system:?})"

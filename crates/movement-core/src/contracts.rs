@@ -684,6 +684,22 @@ fn check_known_keys(
     Ok(())
 }
 
+fn validate_metadata_map(
+    map: &Map<String, Value>,
+    path: &str,
+    depth: usize,
+) -> Result<(), CoreError> {
+    if depth > MAX_METADATA_DEPTH {
+        return Err(cverr(format!(
+            "{path} exceeds maximum nesting depth ({MAX_METADATA_DEPTH})"
+        )));
+    }
+    for (k, v) in map {
+        validate_metadata_value(v, &format!("{path}.{k}"), depth + 1)?;
+    }
+    Ok(())
+}
+
 fn validate_metadata_value(value: &Value, path: &str, depth: usize) -> Result<(), CoreError> {
     if depth > MAX_METADATA_DEPTH {
         return Err(cverr(format!(
@@ -706,12 +722,7 @@ fn validate_metadata_value(value: &Value, path: &str, depth: usize) -> Result<()
             }
             Ok(())
         }
-        Value::Object(map) => {
-            for (k, v) in map {
-                validate_metadata_value(v, &format!("{path}.{k}"), depth + 1)?;
-            }
-            Ok(())
-        }
+        Value::Object(map) => validate_metadata_map(map, path, depth),
     }
 }
 
@@ -1498,7 +1509,7 @@ pub fn validate_observation_envelope(env: &ObservationEnvelope) -> Result<(), Co
         validate_person_struct(d, &format!("unassigned_detections[{idx}]"), false)?;
     }
     check_optional_non_empty_str(env.calibration_ref.as_deref(), "calibration_ref")?;
-    validate_metadata_value(&Value::Object(env.metadata.clone()), "metadata", 0)?;
+    validate_metadata_map(&env.metadata, "metadata", 0)?;
     Ok(())
 }
 

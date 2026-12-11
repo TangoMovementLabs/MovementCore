@@ -82,6 +82,8 @@ def test_stage_r2_timestamp_bankers_rounding_and_bounds() -> None:
     with pytest.raises(ContractValidationError):
         seconds_to_timestamp_ms((2**63) / 1000.0)
     with pytest.raises(ContractValidationError):
+        seconds_to_timestamp_ms(10**400)
+    with pytest.raises(ContractValidationError):
         timestamp_ms_to_seconds(2**63)
 
 
@@ -131,6 +133,27 @@ def test_stage_r2_deep_and_cyclic_metadata_rejected_without_recursion_error() ->
                     "height": 480,
                 },
                 "metadata": cyclic,
+            }
+        )
+
+    # Acyclic shared-reference DAG ("billion laughs") is stopped by cumulative node budget.
+    dag: Any = [1, 2]
+    for _ in range(25):
+        dag = [dag, dag]
+    with pytest.raises(ContractValidationError, match="node budget"):
+        observation_from_dict(
+            {
+                "schema_version": "1.0",
+                "session_id": "s-dag",
+                "timestamp_ms": 0,
+                "source": {
+                    "provider": "mediapipe",
+                    "model_version": "v1",
+                    "landmark_schema": "compat_19",
+                    "width": 640,
+                    "height": 480,
+                },
+                "metadata": {"dag": dag},
             }
         )
 
