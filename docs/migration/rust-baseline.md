@@ -41,7 +41,7 @@ Key factual findings from Stage R0 source inspection and baseline test runs:
 | `MovementCore` (`v0.1.0` tag) | `TangoMovementLabs/MovementCore` | `140e83f531dd5f74e26038a80f58b32e392d3058` | Lightweight/annotated tag present in Git refs |
 | `TangoPosture` (`main`, `v0.6.0`) | `TangoMovementLabs/TangoPosture` (`TangoPostureOpenCommunity`) | `70006468634051c094df9854d061aaede9e29a30` | Pre-release `v0.6.0` published 9 Dec (`run 48282630899`: all `checks`, desktop `build` installers Windows/macOS/Linux, `SHA256SUMS.txt`, and `publish` passed; `dispatch-downstream` failed on missing secret) |
 | `TangoPosture` (`develop`) | `TangoMovementLabs/TangoPosture` | `93e1223ec4ea657c15b5d90e004ac655a0cef12b` | Identical code tree to `origin/main` (`git diff origin/main..origin/develop` is empty); pins `movement-core[mediapipe] @ git+...ed8e5d7` |
-| Local Installed Desktop App | `C:\Users\corre\AppData\Local\Programs\TangoPosture` | `tango-posture 0.5.4` | Installed pre-Stage 9B desktop build (`pydantic_core` present in `_internal/`, no `movement-core` dist info); `v0.6.0` installer not yet installed locally |
+| Local Installed Desktop App | `%LOCALAPPDATA%\Programs\TangoPosture` | `tango-posture 0.5.4` | Installed pre-Stage 9B desktop build (`pydantic_core` present in `_internal/`, no `movement-core` dist info); `v0.6.0` installer not yet installed locally |
 
 ### Non-History-Rewriting `v0.2.0` Tag Resolution Note
 Per `MC-RUST-001` Section 11, do not overwrite git history to rescue the `v0.2.0` mismatch:
