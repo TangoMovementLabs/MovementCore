@@ -9,6 +9,7 @@
 pub mod contracts;
 pub mod geometry;
 pub mod quality;
+pub mod tracking;
 
 use thiserror::Error;
 
@@ -28,6 +29,13 @@ pub use geometry::{
     wrapped_i64,
 };
 pub use quality::reliable;
+pub use tracking::{
+    AnalysisRegion, AssignmentTrace, CORE_LANDMARKS, SessionTracker, TrackAnchor, TrackCandidate,
+    TrackStateSnapshot, TrackedFrame, TrackedObservation, TrackingConfig, TrackingResult,
+    are_near_duplicate_candidates, canonical_xy, extract_pose_candidate,
+    filter_and_deduplicate_candidates, filter_and_deduplicate_poses, track_sequence,
+    validate_anchors,
+};
 
 /// Semantic package version matching workspace `Cargo.toml` and `pyproject.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
