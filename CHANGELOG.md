@@ -6,6 +6,8 @@ The format is based on Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-09
+
 ### Added
 
 - **Stage 9A Session Isolation, Calibration, Temporal Processing & Unified Pipelines (`movement_core.temporal`, `movement_core.calibration`, `movement_core.pipelines`):**
