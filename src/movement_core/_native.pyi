@@ -77,4 +77,75 @@ def frame_json_to_envelope_json(
     calibration_ref: str | None = None,
 ) -> str: ...
 def envelope_json_to_frame_json(payload: str) -> str: ...
+class NativeSessionTracker:
+    def __init__(
+        self,
+        session_id: str,
+        config_json: str,
+        anchors_json: str = "[]",
+    ) -> None: ...
+    def add_anchors_json(self, anchors_json: str) -> None: ...
+    def process_candidates_json(
+        self,
+        frame_index: int,
+        timestamp: float,
+        width: int,
+        height: int,
+        candidates_json: str,
+        anchors_json: str = "[]",
+    ) -> str: ...
+    def process_observation_json(
+        self,
+        frame_index: int,
+        observation_json: str,
+        analysis_region_json: str | None = None,
+        anchors_json: str = "[]",
+    ) -> str: ...
+    def terminated_track_ids(self) -> list[str]: ...
+    def active_track_ids(self) -> list[str]: ...
+    def active_tracks_json(self) -> str: ...
+    def pending_anchors_json(self) -> str: ...
+    def diagnostics_json(self) -> str: ...
+    def traces_json(self) -> str: ...
+    def result_json(self) -> str: ...
+
+def canonical_xy_px(x: float, y: float, width: int, height: int) -> tuple[float, float]: ...
+def validate_tracking_config_json(payload: str) -> str: ...
+def validate_anchors_json(
+    payload: str, max_history_frames: int | None = 4096
+) -> str: ...
+def extract_pose_candidate_json(
+    detection_index: int,
+    landmarks_json: str,
+    width: int,
+    height: int,
+    world_landmarks_json: str | None = None,
+    pose_origin: str | None = None,
+    detection_id: str | None = None,
+    confidence: float = 0.5,
+    min_torso_fraction: float = 0.08,
+) -> str: ...
+def are_near_duplicate_candidates_json(
+    a_json: str,
+    b_json: str,
+    width: int,
+    height: int,
+    confidence: float,
+    max_dist_tl: float = 0.18,
+) -> bool: ...
+def filter_and_deduplicate_candidates_json(
+    candidates_json: str,
+    width: int,
+    height: int,
+    confidence: float = 0.5,
+    duplicate_max_distance_torso_lengths: float = 0.18,
+    analysis_region_json: str | None = None,
+) -> str: ...
+def filter_and_deduplicate_poses_json(
+    observation_json: str,
+    confidence: float = 0.5,
+    min_torso_fraction: float = 0.08,
+    duplicate_max_distance_torso_lengths: float = 0.18,
+    analysis_region_json: str | None = None,
+) -> str: ...
 def backend_info() -> tuple[str, str, str]: ...

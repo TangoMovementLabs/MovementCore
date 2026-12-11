@@ -1,14 +1,17 @@
-//! PyO3 native extension (`movement_core._native`) for MovementCore (`MC-RUST-001` Stage R2).
+//! PyO3 native extension (`movement_core._native`) for MovementCore (`MC-RUST-001` Stage R3).
 
 use std::collections::BTreeMap;
 
 use movement_core::{
-    CONTRACT_VERSION, CoordinateSystem, CoreError, ENGINE_BACKEND, FrameObservation,
-    FrameToEnvelopeOptions, Landmark, PoseOrigin, VERSION, calculate,
-    envelope_to_frame_observation, frame_observation_to_envelope, infer_pose_origin,
-    normalize_pose_origin, parse_observation_json, parse_sequence_json, pixel, reliable,
+    AnalysisRegion, CONTRACT_VERSION, CoordinateSystem, CoreError, ENGINE_BACKEND,
+    FrameObservation, FrameToEnvelopeOptions, Landmark, PoseOrigin, SessionTracker, TrackAnchor,
+    TrackCandidate, TrackingConfig, VERSION, are_near_duplicate_candidates, calculate,
+    canonical_xy, envelope_to_frame_observation, extract_pose_candidate,
+    filter_and_deduplicate_candidates, filter_and_deduplicate_poses, frame_observation_to_envelope,
+    infer_pose_origin, normalize_pose_origin, parse_observation_json, parse_sequence_json,
+    parse_tracking_frame_observation_json, parse_tracking_landmark_map_json, pixel, reliable,
     seconds_to_timestamp_ms, serialize_observation_json, serialize_sequence_json, tag_pose_origin,
-    timestamp_ms_to_seconds, torso_axis_alignment, wrapped, wrapped_i64,
+    timestamp_ms_to_seconds, torso_axis_alignment, validate_anchors, wrapped, wrapped_i64,
 };
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyValueError;
@@ -27,6 +30,16 @@ type FullLandmarkEntry = (
 
 fn core_err_to_py(err: CoreError) -> PyErr {
     PyValueError::new_err(err.to_string())
+}
+
+fn check_json_size(payload: &str, label: &str) -> PyResult<()> {
+    if payload.len() > movement_core::contracts::MAX_JSON_BYTES {
+        return Err(PyValueError::new_err(format!(
+            "{label} JSON exceeds maximum size ({} bytes)",
+            movement_core::contracts::MAX_JSON_BYTES
+        )));
+    }
+    Ok(())
 }
 
 fn tuple_to_landmark(t: LandmarkTuple) -> Landmark {
@@ -320,6 +333,348 @@ fn envelope_json_to_frame_json(payload: &str) -> PyResult<String> {
         .map_err(|e| PyValueError::new_err(format!("Failed to serialize FrameObservation: {e}")))
 }
 
+/// Convert normalized `(x, y)` to canonical `(X right, Y up)` pixel coordinates in Rust.
+#[pyfunction]
+fn canonical_xy_px(x: f64, y: f64, width: i64, height: i64) -> (f64, f64) {
+    let [cx, cy] = canonical_xy(x, y, width, height);
+    (cx, cy)
+}
+
+/// Validate a `TrackingConfig` JSON payload in Rust.
+#[pyfunction]
+fn validate_tracking_config_json(payload: &str) -> PyResult<String> {
+    check_json_size(payload, "TrackingConfig")?;
+    let cfg: TrackingConfig = serde_json::from_str(payload)
+        .map_err(|e| PyValueError::new_err(format!("Invalid TrackingConfig JSON: {e}")))?;
+    cfg.validate().map_err(core_err_to_py)?;
+    serde_json::to_string(&cfg)
+        .map_err(|e| PyValueError::new_err(format!("Failed to serialize TrackingConfig: {e}")))
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AnchorCapArg {
+    Bounded(usize),
+    Unbounded,
+}
+
+impl<'py> FromPyObject<'py> for AnchorCapArg {
+    fn extract_bound(ob: &Bound<'py, PyAny>) -> PyResult<Self> {
+        if ob.is_none() {
+            return Ok(Self::Unbounded);
+        }
+        if ob.is_instance_of::<pyo3::types::PyBool>() || !ob.is_instance_of::<pyo3::types::PyInt>()
+        {
+            return Err(PyValueError::new_err(
+                "max_history_frames must be an int or None",
+            ));
+        }
+        if let Ok(u) = ob.extract::<usize>() {
+            return Ok(Self::Bounded(u.max(64)));
+        }
+        // Call built-in `int.__lt__(ob, 0)` directly so int subclasses cannot hijack `__lt__`.
+        let int_type = ob.py().get_type::<pyo3::types::PyInt>();
+        let is_neg: bool = int_type.getattr("__lt__")?.call1((ob, 0_i64))?.extract()?;
+        if is_neg {
+            Ok(Self::Bounded(64))
+        } else {
+            // Positive integer > usize::MAX cannot be exceeded by an in-memory Vec.
+            Ok(Self::Unbounded)
+        }
+    }
+}
+
+/// Validate and canonically sort a `Vec<TrackAnchor>` JSON payload in Rust.
+#[pyfunction]
+#[pyo3(signature = (payload, max_history_frames=AnchorCapArg::Bounded(4096)))]
+fn validate_anchors_json(payload: &str, max_history_frames: AnchorCapArg) -> PyResult<String> {
+    check_json_size(payload, "TrackAnchor list")?;
+    let anchors: Vec<TrackAnchor> = serde_json::from_str(payload)
+        .map_err(|e| PyValueError::new_err(format!("Invalid TrackAnchor JSON: {e}")))?;
+    let effective_cap = match max_history_frames {
+        AnchorCapArg::Bounded(cap) => Some(cap),
+        AnchorCapArg::Unbounded => None,
+    };
+    let validated = validate_anchors(&anchors, effective_cap).map_err(core_err_to_py)?;
+    serde_json::to_string(&validated)
+        .map_err(|e| PyValueError::new_err(format!("Failed to serialize anchors: {e}")))
+}
+
+/// Extract canonical pixel features and eligibility flags for one pose detection in Rust.
+#[pyfunction]
+#[pyo3(signature = (
+    detection_index,
+    landmarks_json,
+    width,
+    height,
+    world_landmarks_json=None,
+    pose_origin=None,
+    detection_id=None,
+    confidence=0.5,
+    min_torso_fraction=0.08
+))]
+#[allow(clippy::too_many_arguments)]
+fn extract_pose_candidate_json(
+    detection_index: i64,
+    landmarks_json: &str,
+    width: i64,
+    height: i64,
+    world_landmarks_json: Option<&str>,
+    pose_origin: Option<&str>,
+    detection_id: Option<&str>,
+    confidence: f64,
+    min_torso_fraction: f64,
+) -> PyResult<String> {
+    check_json_size(landmarks_json, "landmarks")?;
+    let landmarks = parse_tracking_landmark_map_json(landmarks_json).map_err(core_err_to_py)?;
+    let world_landmarks: Option<BTreeMap<String, Landmark>> = match world_landmarks_json {
+        None => None,
+        Some(raw) => {
+            check_json_size(raw, "world_landmarks")?;
+            Some(parse_tracking_landmark_map_json(raw).map_err(core_err_to_py)?)
+        }
+    };
+    let origin = pose_origin.map(|o| normalize_pose_origin(Some(o), PoseOrigin::Detected));
+    let cand = extract_pose_candidate(
+        detection_index,
+        &landmarks,
+        width,
+        height,
+        world_landmarks.as_ref(),
+        origin,
+        detection_id,
+        confidence,
+        min_torso_fraction,
+    );
+    serde_json::to_string(&cand)
+        .map_err(|e| PyValueError::new_err(format!("Failed to serialize TrackCandidate: {e}")))
+}
+
+/// Return `true` when two serialized `TrackCandidate` objects are near-duplicates in Rust.
+#[pyfunction]
+#[pyo3(signature = (a_json, b_json, width, height, confidence, max_dist_tl=0.18))]
+fn are_near_duplicate_candidates_json(
+    a_json: &str,
+    b_json: &str,
+    width: i64,
+    height: i64,
+    confidence: f64,
+    max_dist_tl: f64,
+) -> PyResult<bool> {
+    check_json_size(a_json, "TrackCandidate")?;
+    check_json_size(b_json, "TrackCandidate")?;
+    let a: TrackCandidate = serde_json::from_str(a_json)
+        .map_err(|e| PyValueError::new_err(format!("Invalid TrackCandidate JSON: {e}")))?;
+    let b: TrackCandidate = serde_json::from_str(b_json)
+        .map_err(|e| PyValueError::new_err(format!("Invalid TrackCandidate JSON: {e}")))?;
+    Ok(are_near_duplicate_candidates(
+        &a,
+        &b,
+        width,
+        height,
+        confidence,
+        max_dist_tl,
+    ))
+}
+
+/// Filter eligible candidates by analysis region and suppress near-duplicates in Rust.
+#[pyfunction]
+#[pyo3(signature = (
+    candidates_json,
+    width,
+    height,
+    confidence=0.5,
+    duplicate_max_distance_torso_lengths=0.18,
+    analysis_region_json=None
+))]
+fn filter_and_deduplicate_candidates_json(
+    candidates_json: &str,
+    width: i64,
+    height: i64,
+    confidence: f64,
+    duplicate_max_distance_torso_lengths: f64,
+    analysis_region_json: Option<&str>,
+) -> PyResult<String> {
+    check_json_size(candidates_json, "TrackCandidate list")?;
+    let cands: Vec<TrackCandidate> = serde_json::from_str(candidates_json)
+        .map_err(|e| PyValueError::new_err(format!("Invalid TrackCandidate list JSON: {e}")))?;
+    let region: Option<AnalysisRegion> =
+        match analysis_region_json {
+            None => None,
+            Some(raw) => {
+                check_json_size(raw, "analysis_region")?;
+                Some(serde_json::from_str(raw).map_err(|e| {
+                    PyValueError::new_err(format!("Invalid analysis_region JSON: {e}"))
+                })?)
+            }
+        };
+    let kept = filter_and_deduplicate_candidates(
+        &cands,
+        width,
+        height,
+        confidence,
+        duplicate_max_distance_torso_lengths,
+        region,
+    );
+    serde_json::to_string(&kept)
+        .map_err(|e| PyValueError::new_err(format!("Failed to serialize candidates: {e}")))
+}
+
+/// Extract, region-filter, and deduplicate candidates from a `FrameObservation` JSON in Rust.
+#[pyfunction]
+#[pyo3(signature = (
+    observation_json,
+    confidence=0.5,
+    min_torso_fraction=0.08,
+    duplicate_max_distance_torso_lengths=0.18,
+    analysis_region_json=None
+))]
+fn filter_and_deduplicate_poses_json(
+    observation_json: &str,
+    confidence: f64,
+    min_torso_fraction: f64,
+    duplicate_max_distance_torso_lengths: f64,
+    analysis_region_json: Option<&str>,
+) -> PyResult<String> {
+    check_json_size(observation_json, "FrameObservation")?;
+    let obs = parse_tracking_frame_observation_json(observation_json).map_err(core_err_to_py)?;
+    let region: Option<AnalysisRegion> =
+        match analysis_region_json {
+            None => None,
+            Some(raw) => {
+                check_json_size(raw, "analysis_region")?;
+                Some(serde_json::from_str(raw).map_err(|e| {
+                    PyValueError::new_err(format!("Invalid analysis_region JSON: {e}"))
+                })?)
+            }
+        };
+    let kept = filter_and_deduplicate_poses(
+        &obs,
+        confidence,
+        min_torso_fraction,
+        duplicate_max_distance_torso_lengths,
+        region,
+    );
+    serde_json::to_string(&kept)
+        .map_err(|e| PyValueError::new_err(format!("Failed to serialize candidates: {e}")))
+}
+
+/// Session-scoped native Rust tracker backing `movement_core.tracking.SessionTracker`.
+#[pyclass]
+pub struct NativeSessionTracker {
+    inner: SessionTracker,
+}
+
+#[pymethods]
+impl NativeSessionTracker {
+    #[new]
+    #[pyo3(signature = (session_id, config_json, anchors_json="[]"))]
+    fn new(session_id: &str, config_json: &str, anchors_json: &str) -> PyResult<Self> {
+        check_json_size(config_json, "TrackingConfig")?;
+        check_json_size(anchors_json, "TrackAnchor list")?;
+        let cfg: TrackingConfig = serde_json::from_str(config_json)
+            .map_err(|e| PyValueError::new_err(format!("Invalid TrackingConfig JSON: {e}")))?;
+        let anchors: Vec<TrackAnchor> = serde_json::from_str(anchors_json)
+            .map_err(|e| PyValueError::new_err(format!("Invalid TrackAnchor JSON: {e}")))?;
+        let inner = SessionTracker::new(session_id, cfg, &anchors).map_err(core_err_to_py)?;
+        Ok(Self { inner })
+    }
+
+    fn add_anchors_json(&mut self, anchors_json: &str) -> PyResult<()> {
+        check_json_size(anchors_json, "TrackAnchor list")?;
+        let anchors: Vec<TrackAnchor> = serde_json::from_str(anchors_json)
+            .map_err(|e| PyValueError::new_err(format!("Invalid TrackAnchor JSON: {e}")))?;
+        self.inner.add_anchors(&anchors).map_err(core_err_to_py)
+    }
+
+    #[pyo3(signature = (frame_index, timestamp, width, height, candidates_json, anchors_json="[]"))]
+    fn process_candidates_json(
+        &mut self,
+        frame_index: i64,
+        timestamp: f64,
+        width: i64,
+        height: i64,
+        candidates_json: &str,
+        anchors_json: &str,
+    ) -> PyResult<String> {
+        check_json_size(candidates_json, "TrackCandidate list")?;
+        check_json_size(anchors_json, "TrackAnchor list")?;
+        let cands: Vec<TrackCandidate> = serde_json::from_str(candidates_json)
+            .map_err(|e| PyValueError::new_err(format!("Invalid TrackCandidate list JSON: {e}")))?;
+        let anchors: Vec<TrackAnchor> = serde_json::from_str(anchors_json)
+            .map_err(|e| PyValueError::new_err(format!("Invalid TrackAnchor JSON: {e}")))?;
+        let frame = self
+            .inner
+            .process_candidates(frame_index, timestamp, width, height, &cands, &anchors)
+            .map_err(core_err_to_py)?;
+        serde_json::to_string(&frame)
+            .map_err(|e| PyValueError::new_err(format!("Failed to serialize TrackedFrame: {e}")))
+    }
+
+    #[pyo3(signature = (frame_index, observation_json, analysis_region_json=None, anchors_json="[]"))]
+    fn process_observation_json(
+        &mut self,
+        frame_index: i64,
+        observation_json: &str,
+        analysis_region_json: Option<&str>,
+        anchors_json: &str,
+    ) -> PyResult<String> {
+        check_json_size(observation_json, "FrameObservation")?;
+        check_json_size(anchors_json, "TrackAnchor list")?;
+        let obs =
+            parse_tracking_frame_observation_json(observation_json).map_err(core_err_to_py)?;
+        let region: Option<AnalysisRegion> = match analysis_region_json {
+            None => None,
+            Some(raw) => {
+                check_json_size(raw, "analysis_region")?;
+                Some(serde_json::from_str(raw).map_err(|e| {
+                    PyValueError::new_err(format!("Invalid analysis_region JSON: {e}"))
+                })?)
+            }
+        };
+        let anchors: Vec<TrackAnchor> = serde_json::from_str(anchors_json)
+            .map_err(|e| PyValueError::new_err(format!("Invalid TrackAnchor JSON: {e}")))?;
+        let frame = self
+            .inner
+            .process_observation(frame_index, &obs, region, &anchors)
+            .map_err(core_err_to_py)?;
+        serde_json::to_string(&frame)
+            .map_err(|e| PyValueError::new_err(format!("Failed to serialize TrackedFrame: {e}")))
+    }
+
+    fn terminated_track_ids(&self) -> Vec<String> {
+        self.inner.terminated_track_ids()
+    }
+
+    fn active_track_ids(&self) -> Vec<String> {
+        self.inner.active_track_ids()
+    }
+
+    fn active_tracks_json(&self) -> PyResult<String> {
+        serde_json::to_string(&self.inner.active_tracks_snapshot())
+            .map_err(|e| PyValueError::new_err(format!("Failed to serialize active tracks: {e}")))
+    }
+
+    fn pending_anchors_json(&self) -> PyResult<String> {
+        serde_json::to_string(self.inner.pending_anchors())
+            .map_err(|e| PyValueError::new_err(format!("Failed to serialize pending anchors: {e}")))
+    }
+
+    fn diagnostics_json(&self) -> PyResult<String> {
+        serde_json::to_string(&self.inner.diagnostics())
+            .map_err(|e| PyValueError::new_err(format!("Failed to serialize diagnostics: {e}")))
+    }
+
+    fn traces_json(&self) -> PyResult<String> {
+        serde_json::to_string(&self.inner.traces())
+            .map_err(|e| PyValueError::new_err(format!("Failed to serialize traces: {e}")))
+    }
+
+    fn result_json(&self) -> PyResult<String> {
+        serde_json::to_string(&self.inner.result())
+            .map_err(|e| PyValueError::new_err(format!("Failed to serialize TrackingResult: {e}")))
+    }
+}
+
 /// Return diagnostic metadata about the loaded Rust native extension.
 #[pyfunction]
 fn backend_info() -> (&'static str, &'static str, &'static str) {
@@ -332,6 +687,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("NATIVE_VERSION", VERSION)?;
     m.add("CONTRACT_VERSION", CONTRACT_VERSION)?;
     m.add_class::<NativeLandmark>()?;
+    m.add_class::<NativeSessionTracker>()?;
     m.add_function(wrap_pyfunction!(pixel_xy, m)?)?;
     m.add_function(wrap_pyfunction!(wrapped_deg, m)?)?;
     m.add_function(wrap_pyfunction!(reliable_landmark, m)?)?;
@@ -346,6 +702,13 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(validate_sequence_json, m)?)?;
     m.add_function(wrap_pyfunction!(frame_json_to_envelope_json, m)?)?;
     m.add_function(wrap_pyfunction!(envelope_json_to_frame_json, m)?)?;
+    m.add_function(wrap_pyfunction!(canonical_xy_px, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_tracking_config_json, m)?)?;
+    m.add_function(wrap_pyfunction!(validate_anchors_json, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_pose_candidate_json, m)?)?;
+    m.add_function(wrap_pyfunction!(are_near_duplicate_candidates_json, m)?)?;
+    m.add_function(wrap_pyfunction!(filter_and_deduplicate_candidates_json, m)?)?;
+    m.add_function(wrap_pyfunction!(filter_and_deduplicate_poses_json, m)?)?;
     m.add_function(wrap_pyfunction!(backend_info, m)?)?;
     Ok(())
 }
