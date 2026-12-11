@@ -6,7 +6,7 @@ Extracted under Apache-2.0 from TangoPostureOpenCommunity (`domain.py`).
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
 from movement_core._backend import load_native
@@ -54,8 +54,23 @@ def infer_pose_origin(
 
 
 def tag_pose_origin(pose: Mapping[str, Landmark], origin: PoseOrigin) -> dict[str, Landmark]:
-    """Return a shallow copy of ``pose`` with every landmark stamped with ``origin``."""
-    return {name: replace(lm, origin=origin) for name, lm in pose.items()}
+    """Return a shallow copy of ``pose`` with every landmark stamped with ``origin`` via Rust."""
+    entries = [
+        (name, float(lm.x), float(lm.y), lm.visibility, lm.presence, lm.z, str(lm.origin))
+        for name, lm in pose.items()
+    ]
+    tagged = _NATIVE.tag_pose_origin_entries(entries, str(origin))
+    return {
+        name: Landmark(
+            x=x,
+            y=y,
+            visibility=vis,
+            presence=pres,
+            z=z,
+            origin=cast(PoseOrigin, orig),
+        )
+        for name, x, y, vis, pres, z, orig in tagged
+    }
 
 
 @dataclass(frozen=True)

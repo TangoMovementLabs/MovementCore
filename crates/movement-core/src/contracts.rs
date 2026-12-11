@@ -237,6 +237,17 @@ pub fn infer_pose_origin(origins: &[Option<&str>], default: PoseOrigin) -> PoseO
     }
 }
 
+/// Return a copy of `pose` with every landmark stamped with `origin`.
+#[must_use]
+pub fn tag_pose_origin(
+    pose: &BTreeMap<String, Landmark>,
+    origin: PoseOrigin,
+) -> BTreeMap<String, Landmark> {
+    pose.iter()
+        .map(|(name, lm)| (name.clone(), Landmark { origin, ..*lm }))
+        .collect()
+}
+
 /// Coordinate space of a wire `ObservationEnvelope`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -479,9 +490,57 @@ pub struct FrameObservation {
     pub width: i64,
     pub height: i64,
     pub poses: Vec<BTreeMap<String, Landmark>>,
+    #[serde(default)]
     pub world_poses: Vec<BTreeMap<String, Landmark>>,
+    #[serde(default)]
     pub pose_origins: Vec<PoseOrigin>,
 }
+
+impl FrameObservation {
+    /// Return explicit pose origin at `index`, or infer from landmarks if omitted.
+    #[must_use]
+    pub fn pose_origin_at(&self, index: usize) -> PoseOrigin {
+        if let Some(&origin) = self.pose_origins.get(index) {
+            return origin;
+        }
+        if let Some(pose) = self.poses.get(index) {
+            let origins: Vec<Option<&str>> =
+                pose.values().map(|lm| Some(lm.origin.as_str())).collect();
+            return infer_pose_origin(&origins, PoseOrigin::Detected);
+        }
+        PoseOrigin::Detected
+    }
+}
+
+/// Options for adapting a legacy [`FrameObservation`] into an [`ObservationEnvelope`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrameToEnvelopeOptions {
+    pub session_id: String,
+    pub provider: String,
+    pub model_version: String,
+    pub landmark_schema: String,
+    pub model_hash: Option<String>,
+    pub coordinate_system: CoordinateSystem,
+    pub calibration_ref: Option<String>,
+}
+
+impl Default for FrameToEnvelopeOptions {
+    fn default() -> Self {
+        Self {
+            session_id: "legacy".to_owned(),
+            provider: "legacy".to_owned(),
+            model_version: "unknown".to_owned(),
+            landmark_schema: "compat_19".to_owned(),
+            model_hash: None,
+            coordinate_system: CoordinateSystem::ImageNormalized,
+            calibration_ref: None,
+        }
+    }
+}
+
+/// Exact `2^63` in IEEE-754 `f64`. Any scaled millisecond value `>=` this constant
+/// cannot fit in signed 64-bit `i64` without saturating on `as i64`.
+const MAX_EXCLUSIVE_TIMESTAMP_MS_F64: f64 = 9_223_372_036_854_775_808.0;
 
 /// Convert non-negative finite seconds into integer milliseconds using IEEE-754
 /// round-ties-to-even (matching Python `round(seconds * 1000.0)`).
@@ -497,12 +556,18 @@ pub fn seconds_to_timestamp_ms(seconds: f64) -> Result<i64, CoreError> {
         ));
     }
     let scaled = seconds * 1000.0;
-    if !scaled.is_finite() || scaled > (i64::MAX as f64) {
+    if !scaled.is_finite() || scaled >= MAX_EXCLUSIVE_TIMESTAMP_MS_F64 {
         return Err(CoreError::ContractValidation(
             "timestamp_seconds exceeds supported millisecond range".to_owned(),
         ));
     }
-    Ok(scaled.round_ties_even() as i64)
+    let rounded = scaled.round_ties_even();
+    if !rounded.is_finite() || rounded >= MAX_EXCLUSIVE_TIMESTAMP_MS_F64 {
+        return Err(CoreError::ContractValidation(
+            "timestamp_seconds exceeds supported millisecond range".to_owned(),
+        ));
+    }
+    Ok(rounded as i64)
 }
 
 /// Convert non-negative integer milliseconds into seconds.
@@ -546,10 +611,10 @@ fn require_int(value: &Value, field: &str, min: Option<i64>) -> Result<i64, Core
     let n = value
         .as_i64()
         .ok_or_else(|| cverr(format!("{field} must be an integer")))?;
-    if let Some(m) = min
-        && n < m
-    {
-        return Err(cverr(format!("{field} must be >= {m}")));
+    if let Some(m) = min {
+        if n < m {
+            return Err(cverr(format!("{field} must be >= {m}")));
+        }
     }
     Ok(n)
 }
@@ -570,15 +635,15 @@ fn require_finite_f64(
     if strictly_positive && num <= 0.0 {
         return Err(cverr(format!("{field} must be > 0")));
     }
-    if let Some(m) = min
-        && num < m
-    {
-        return Err(cverr(format!("{field} must be >= {m}")));
+    if let Some(m) = min {
+        if num < m {
+            return Err(cverr(format!("{field} must be >= {m}")));
+        }
     }
-    if let Some(m) = max
-        && num > m
-    {
-        return Err(cverr(format!("{field} must be <= {m}")));
+    if let Some(m) = max {
+        if num > m {
+            return Err(cverr(format!("{field} must be <= {m}")));
+        }
     }
     Ok(num)
 }
@@ -628,10 +693,10 @@ fn validate_metadata_value(value: &Value, path: &str, depth: usize) -> Result<()
     match value {
         Value::Null | Value::Bool(_) | Value::String(_) => Ok(()),
         Value::Number(n) => {
-            if let Some(f) = n.as_f64()
-                && !f.is_finite()
-            {
-                return Err(cverr(format!("{path} must not contain non-finite float")));
+            if let Some(f) = n.as_f64() {
+                if !f.is_finite() {
+                    return Err(cverr(format!("{path} must not contain non-finite float")));
+                }
             }
             Ok(())
         }
@@ -1008,10 +1073,10 @@ fn parse_envelope_value(value: &Value, strict: bool) -> Result<ObservationEnvelo
     let mut persons = Vec::with_capacity(persons_raw.len());
     for (idx, p) in persons_raw.iter().enumerate() {
         let vp = parse_person_value(p, &format!("persons[{idx}]"), strict, true)?;
-        if let Some(ref tid) = vp.track_id
-            && !seen_track_ids.insert(tid.clone())
-        {
-            return Err(cverr(format!("Duplicate track_id in frame: {tid:?}")));
+        if let Some(ref tid) = vp.track_id {
+            if !seen_track_ids.insert(tid.clone()) {
+                return Err(cverr(format!("Duplicate track_id in frame: {tid:?}")));
+            }
         }
         persons.push(vp);
     }
@@ -1160,15 +1225,15 @@ fn map_json_parse_err(payload: &str, err: &serde_json::Error, label: &str) -> Co
     if err.is_syntax() {
         let line_idx = err.line().saturating_sub(1);
         let col_idx = err.column().saturating_sub(1);
-        if let Some(line_str) = payload.lines().nth(line_idx)
-            && let Some(tail) = line_str.get(col_idx..)
-        {
-            let trimmed = tail.trim_start();
-            for token in ["NaN", "Infinity", "-Infinity"] {
-                if trimmed.starts_with(token) {
-                    return cverr(format!(
-                        "Non-standard JSON numeric constant {token:?} is forbidden"
-                    ));
+        if let Some(line_str) = payload.lines().nth(line_idx) {
+            if let Some(tail) = line_str.get(col_idx..) {
+                let trimmed = tail.trim_start();
+                for token in ["NaN", "Infinity", "-Infinity"] {
+                    if trimmed.starts_with(token) {
+                        return cverr(format!(
+                            "Non-standard JSON numeric constant {token:?} is forbidden"
+                        ));
+                    }
                 }
             }
         }
@@ -1191,8 +1256,338 @@ pub fn parse_observation_json(
     parse_envelope_value(&parsed, strict)
 }
 
-/// Serialize an [`ObservationEnvelope`] to strict finite JSON.
+fn check_non_empty_str(s: &str, field: &str) -> Result<(), CoreError> {
+    if s.trim().is_empty() {
+        return Err(cverr(format!("{field} must be a non-empty string")));
+    }
+    Ok(())
+}
+
+fn check_optional_non_empty_str(s: Option<&str>, field: &str) -> Result<(), CoreError> {
+    if let Some(v) = s {
+        check_non_empty_str(v, field)?;
+    }
+    Ok(())
+}
+
+fn check_finite_f64(
+    num: f64,
+    field: &str,
+    min: Option<f64>,
+    max: Option<f64>,
+    strictly_positive: bool,
+) -> Result<(), CoreError> {
+    if !num.is_finite() {
+        return Err(cverr(format!("{field} must be finite")));
+    }
+    if strictly_positive && num <= 0.0 {
+        return Err(cverr(format!("{field} must be > 0")));
+    }
+    if let Some(m) = min {
+        if num < m {
+            return Err(cverr(format!("{field} must be >= {m}")));
+        }
+    }
+    if let Some(m) = max {
+        if num > m {
+            return Err(cverr(format!("{field} must be <= {m}")));
+        }
+    }
+    Ok(())
+}
+
+fn validate_source_struct(source: &ObservationSource) -> Result<(), CoreError> {
+    check_non_empty_str(&source.provider, "source.provider")?;
+    check_non_empty_str(&source.model_version, "source.model_version")?;
+    check_non_empty_str(&source.landmark_schema, "source.landmark_schema")?;
+    if source.width < 1 {
+        return Err(cverr("source.width must be >= 1"));
+    }
+    if source.height < 1 {
+        return Err(cverr("source.height must be >= 1"));
+    }
+    check_optional_non_empty_str(source.model_hash.as_deref(), "source.model_hash")?;
+    if !matches!(source.orientation_degrees, 0 | 90 | 180 | 270) {
+        return Err(cverr(
+            "source.orientation_degrees must be one of 0, 90, 180, 270",
+        ));
+    }
+    check_finite_f64(
+        source.pixel_aspect_ratio,
+        "source.pixel_aspect_ratio",
+        None,
+        None,
+        true,
+    )?;
+    Ok(())
+}
+
+fn validate_landmark_struct(lm: &Landmark, path: &str) -> Result<(), CoreError> {
+    check_finite_f64(lm.x, &format!("{path}.x"), None, None, false)?;
+    check_finite_f64(lm.y, &format!("{path}.y"), None, None, false)?;
+    if let Some(z) = lm.z {
+        check_finite_f64(z, &format!("{path}.z"), None, None, false)?;
+    }
+    if let Some(v) = lm.visibility {
+        check_finite_f64(
+            v,
+            &format!("{path}.visibility"),
+            Some(0.0),
+            Some(1.0),
+            false,
+        )?;
+    }
+    if let Some(p) = lm.presence {
+        check_finite_f64(p, &format!("{path}.presence"), Some(0.0), Some(1.0), false)?;
+    }
+    Ok(())
+}
+
+fn validate_landmark_map_struct(
+    landmarks: &BTreeMap<String, Landmark>,
+    path: &str,
+) -> Result<(), CoreError> {
+    for (k, lm) in landmarks {
+        if k.trim().is_empty() {
+            return Err(cverr(format!(
+                "{path} landmark name must be a non-empty string"
+            )));
+        }
+        validate_landmark_struct(lm, &format!("{path}.{k}"))?;
+    }
+    Ok(())
+}
+
+fn validate_identity_struct(id: &IdentityRecord, path: &str) -> Result<(), CoreError> {
+    check_optional_non_empty_str(
+        id.track_namespace.as_deref(),
+        &format!("{path}.track_namespace"),
+    )?;
+    if let Some(score) = id.association_score {
+        check_finite_f64(
+            score,
+            &format!("{path}.association_score"),
+            None,
+            None,
+            false,
+        )?;
+    }
+    if let Some(margin) = id.association_margin {
+        check_finite_f64(
+            margin,
+            &format!("{path}.association_margin"),
+            None,
+            None,
+            false,
+        )?;
+    }
+    check_non_empty_str(&id.method, &format!("{path}.method"))?;
+    if let Some(gap) = id.gap_seconds {
+        check_finite_f64(gap, &format!("{path}.gap_seconds"), Some(0.0), None, false)?;
+    }
+    check_optional_non_empty_str(id.reset_reason.as_deref(), &format!("{path}.reset_reason"))?;
+    check_optional_non_empty_str(
+        id.algorithm_version.as_deref(),
+        &format!("{path}.algorithm_version"),
+    )?;
+    if id.visually_verified {
+        if !matches!(
+            id.status,
+            IdentityState::Confirmed | IdentityState::Reacquired
+        ) {
+            return Err(cverr(format!(
+                "{path}.visually_verified requires status 'confirmed' or 'reacquired'"
+            )));
+        }
+        if id.occluded {
+            return Err(cverr(format!(
+                "{path}.visually_verified cannot be True when occluded is True"
+            )));
+        }
+        if !VISUAL_EVIDENCE_METHODS.contains(&id.method.as_str()) {
+            return Err(cverr(format!(
+                "{path}.visually_verified requires an approved visual method (got {:?})",
+                id.method
+            )));
+        }
+        if id.algorithm_version.is_none() || id.association_score.is_none() {
+            return Err(cverr(format!(
+                "{path}.visually_verified requires non-null algorithm_version and association_score"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_person_struct(
+    person: &PersonObservation,
+    path: &str,
+    allow_track_id: bool,
+) -> Result<(), CoreError> {
+    if !allow_track_id && person.track_id.is_some() {
+        return Err(cverr(format!(
+            "{path}.track_id must be None for unassigned_detections"
+        )));
+    }
+    check_optional_non_empty_str(person.track_id.as_deref(), &format!("{path}.track_id"))?;
+    check_optional_non_empty_str(
+        person.detection_id.as_deref(),
+        &format!("{path}.detection_id"),
+    )?;
+    validate_identity_struct(&person.identity, &format!("{path}.identity"))?;
+    if person.track_id.is_some() && person.identity.track_namespace.is_none() {
+        return Err(cverr(format!(
+            "{path}.identity.track_namespace is required when track_id is non-null"
+        )));
+    }
+    validate_landmark_map_struct(&person.landmarks, &format!("{path}.landmarks"))?;
+    if let Some(ref wl) = person.world_landmarks {
+        validate_landmark_map_struct(wl, &format!("{path}.world_landmarks"))?;
+    }
+    if person.identity.visually_verified {
+        if person.track_id.is_none() {
+            return Err(cverr(format!(
+                "{path}.identity.visually_verified requires non-null track_id"
+            )));
+        }
+        if !matches!(
+            person.pose_origin,
+            PoseOrigin::Detected | PoseOrigin::CropDetected
+        ) {
+            return Err(cverr(format!(
+                "{path}.identity.visually_verified requires observed pose_origin ('detected' or 'crop_detected')"
+            )));
+        }
+        let has_observed_lm = person
+            .landmarks
+            .values()
+            .any(|lm| matches!(lm.origin, PoseOrigin::Detected | PoseOrigin::CropDetected));
+        if !has_observed_lm {
+            return Err(cverr(format!(
+                "{path}.identity.visually_verified requires at least one observed landmark"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate all contract invariants and float finiteness on an [`ObservationEnvelope`].
+pub fn validate_observation_envelope(env: &ObservationEnvelope) -> Result<(), CoreError> {
+    check_non_empty_str(&env.schema_version, "observation.schema_version")?;
+    if env.schema_version != ENVELOPE_SCHEMA_VERSION {
+        return Err(cverr(format!(
+            "Unsupported schema_version: {:?}",
+            env.schema_version
+        )));
+    }
+    check_non_empty_str(&env.session_id, "session_id")?;
+    if env.timestamp_ms < 0 {
+        return Err(cverr("timestamp_ms must be >= 0"));
+    }
+    validate_source_struct(&env.source)?;
+    let mut seen_track_ids = HashSet::new();
+    for (idx, p) in env.persons.iter().enumerate() {
+        validate_person_struct(p, &format!("persons[{idx}]"), true)?;
+        if let Some(ref tid) = p.track_id {
+            if !seen_track_ids.insert(tid.clone()) {
+                return Err(cverr(format!("Duplicate track_id in frame: {tid:?}")));
+            }
+        }
+    }
+    for (idx, d) in env.unassigned_detections.iter().enumerate() {
+        validate_person_struct(d, &format!("unassigned_detections[{idx}]"), false)?;
+    }
+    check_optional_non_empty_str(env.calibration_ref.as_deref(), "calibration_ref")?;
+    validate_metadata_value(&Value::Object(env.metadata.clone()), "metadata", 0)?;
+    Ok(())
+}
+
+/// Validate all contract invariants and float finiteness on an [`ObservationSequence`].
+pub fn validate_observation_sequence(seq: &ObservationSequence) -> Result<(), CoreError> {
+    check_non_empty_str(&seq.schema_version, "sequence.schema_version")?;
+    if seq.schema_version != ENVELOPE_SCHEMA_VERSION {
+        return Err(cverr(format!(
+            "Unsupported schema_version: {:?}",
+            seq.schema_version
+        )));
+    }
+    check_non_empty_str(&seq.session_id, "session_id")?;
+    validate_source_struct(&seq.source)?;
+    if let Some(ref cap) = seq.capabilities {
+        check_non_empty_str(&cap.provider, "ProviderCapabilities.provider")?;
+        check_non_empty_str(&cap.model_version, "ProviderCapabilities.model_version")?;
+        check_non_empty_str(&cap.landmark_schema, "ProviderCapabilities.landmark_schema")?;
+        if cap.supported_landmarks.is_empty() {
+            return Err(cverr(
+                "ProviderCapabilities.supported_landmarks must be non-empty strings",
+            ));
+        }
+        for lm in &cap.supported_landmarks {
+            check_non_empty_str(lm, "ProviderCapabilities.supported_landmarks")?;
+        }
+        if cap.coordinate_systems.is_empty() {
+            return Err(cverr(
+                "ProviderCapabilities.coordinate_systems contains unsupported value",
+            ));
+        }
+    }
+    let mut prev_ts: Option<i64> = None;
+    for (idx, obs) in seq.observations.iter().enumerate() {
+        validate_observation_envelope(obs)?;
+        if obs.session_id != seq.session_id {
+            return Err(cverr(format!(
+                "observations[{idx}].session_id ({:?}) != {:?}",
+                obs.session_id, seq.session_id
+            )));
+        }
+        if let Some(prev) = prev_ts {
+            if obs.timestamp_ms < prev {
+                return Err(cverr(format!(
+                    "Non-monotonic timestamps in sequence at index {idx}: {} < {prev}",
+                    obs.timestamp_ms
+                )));
+            }
+        }
+        prev_ts = Some(obs.timestamp_ms);
+    }
+    let mut track_to_label: HashMap<(i64, String), String> = HashMap::new();
+    let mut label_to_track: HashMap<(i64, String), String> = HashMap::new();
+    for (idx, va) in seq.anchors.iter().enumerate() {
+        let path = format!("anchors[{idx}]");
+        if va.timestamp_ms < 0 {
+            return Err(cverr(format!("{path}.timestamp_ms must be >= 0")));
+        }
+        check_non_empty_str(&va.track_id, &format!("{path}.track_id"))?;
+        check_non_empty_str(&va.label, &format!("{path}.label"))?;
+        check_optional_non_empty_str(va.anchor_id.as_deref(), &format!("{path}.anchor_id"))?;
+        check_non_empty_str(&va.source, &format!("{path}.source"))?;
+        let tk_key = (va.timestamp_ms, va.track_id.clone());
+        let lb_key = (va.timestamp_ms, va.label.clone());
+        if let Some(existing) = track_to_label.get(&tk_key) {
+            if existing != &va.label {
+                return Err(cverr(format!(
+                    "Contradictory anchor for track_id={:?} at {}ms",
+                    va.track_id, va.timestamp_ms
+                )));
+            }
+        }
+        if let Some(existing) = label_to_track.get(&lb_key) {
+            if existing != &va.track_id {
+                return Err(cverr(format!(
+                    "Contradictory anchor for label={:?} at {}ms",
+                    va.label, va.timestamp_ms
+                )));
+            }
+        }
+        track_to_label.insert(tk_key, va.label.clone());
+        label_to_track.insert(lb_key, va.track_id.clone());
+    }
+    Ok(())
+}
+
+/// Serialize a validated [`ObservationEnvelope`] to strict finite JSON.
 pub fn serialize_observation_json(env: &ObservationEnvelope) -> Result<String, CoreError> {
+    validate_observation_envelope(env)?;
     serde_json::to_string(env).map_err(|e| cverr(format!("Failed to serialize observation: {e}")))
 }
 
@@ -1258,13 +1653,13 @@ pub fn parse_sequence_json(payload: &str, strict: bool) -> Result<ObservationSeq
                 vobs.session_id, session_id
             )));
         }
-        if let Some(prev) = prev_ts
-            && vobs.timestamp_ms < prev
-        {
-            return Err(cverr(format!(
-                "Non-monotonic timestamps in sequence at index {idx}: {} < {prev}",
-                vobs.timestamp_ms
-            )));
+        if let Some(prev) = prev_ts {
+            if vobs.timestamp_ms < prev {
+                return Err(cverr(format!(
+                    "Non-monotonic timestamps in sequence at index {idx}: {} < {prev}",
+                    vobs.timestamp_ms
+                )));
+            }
         }
         prev_ts = Some(vobs.timestamp_ms);
         observations.push(vobs);
@@ -1277,21 +1672,21 @@ pub fn parse_sequence_json(payload: &str, strict: bool) -> Result<ObservationSeq
         let va = parse_anchor_value(a, idx, strict)?;
         let tk_key = (va.timestamp_ms, va.track_id.clone());
         let lb_key = (va.timestamp_ms, va.label.clone());
-        if let Some(existing) = track_to_label.get(&tk_key)
-            && existing != &va.label
-        {
-            return Err(cverr(format!(
-                "Contradictory anchor for track_id={:?} at {}ms",
-                va.track_id, va.timestamp_ms
-            )));
+        if let Some(existing) = track_to_label.get(&tk_key) {
+            if existing != &va.label {
+                return Err(cverr(format!(
+                    "Contradictory anchor for track_id={:?} at {}ms",
+                    va.track_id, va.timestamp_ms
+                )));
+            }
         }
-        if let Some(existing) = label_to_track.get(&lb_key)
-            && existing != &va.track_id
-        {
-            return Err(cverr(format!(
-                "Contradictory anchor for label={:?} at {}ms",
-                va.label, va.timestamp_ms
-            )));
+        if let Some(existing) = label_to_track.get(&lb_key) {
+            if existing != &va.track_id {
+                return Err(cverr(format!(
+                    "Contradictory anchor for label={:?} at {}ms",
+                    va.label, va.timestamp_ms
+                )));
+            }
         }
         track_to_label.insert(tk_key, va.label.clone());
         label_to_track.insert(lb_key, va.track_id.clone());
@@ -1309,15 +1704,80 @@ pub fn parse_sequence_json(payload: &str, strict: bool) -> Result<ObservationSeq
     })
 }
 
-/// Serialize an [`ObservationSequence`] to strict finite JSON.
+/// Serialize a validated [`ObservationSequence`] to strict finite JSON.
 pub fn serialize_sequence_json(seq: &ObservationSequence) -> Result<String, CoreError> {
+    validate_observation_sequence(seq)?;
     serde_json::to_string(seq).map_err(|e| cverr(format!("Failed to serialize sequence: {e}")))
+}
+
+/// Adapt a legacy [`FrameObservation`] into a validated [`ObservationEnvelope`].
+pub fn frame_observation_to_envelope(
+    obs: &FrameObservation,
+    opts: &FrameToEnvelopeOptions,
+) -> Result<ObservationEnvelope, CoreError> {
+    if opts.coordinate_system != CoordinateSystem::ImageNormalized {
+        return Err(cverr(
+            "frame_observation_to_envelope only supports coordinate_system='image_normalized'",
+        ));
+    }
+    let timestamp_ms = seconds_to_timestamp_ms(obs.timestamp)?;
+    let mut persons = Vec::with_capacity(obs.poses.len());
+    let mut inferred_indices: Vec<Value> = Vec::new();
+    for (idx, pose) in obs.poses.iter().enumerate() {
+        if idx >= obs.pose_origins.len() {
+            inferred_indices.push(Value::from(idx as u64));
+        }
+        let world_landmarks = obs
+            .world_poses
+            .get(idx)
+            .filter(|wp| !wp.is_empty())
+            .cloned();
+        persons.push(PersonObservation {
+            track_id: None,
+            detection_id: Some(format!("det-{idx}")),
+            identity: IdentityRecord::default(),
+            pose_origin: obs.pose_origin_at(idx),
+            landmarks: pose.clone(),
+            world_landmarks,
+        });
+    }
+    let mut metadata = Map::new();
+    if !inferred_indices.is_empty() {
+        metadata.insert(
+            "inferred_pose_origin_indices".to_owned(),
+            Value::Array(inferred_indices),
+        );
+    }
+    let env = ObservationEnvelope {
+        schema_version: ENVELOPE_SCHEMA_VERSION.to_owned(),
+        session_id: opts.session_id.clone(),
+        timestamp_ms,
+        source: ObservationSource {
+            provider: opts.provider.clone(),
+            model_version: opts.model_version.clone(),
+            landmark_schema: opts.landmark_schema.clone(),
+            width: obs.width,
+            height: obs.height,
+            model_hash: opts.model_hash.clone(),
+            orientation_degrees: 0,
+            mirrored: false,
+            pixel_aspect_ratio: 1.0,
+        },
+        coordinate_system: opts.coordinate_system,
+        persons,
+        unassigned_detections: Vec::new(),
+        calibration_ref: opts.calibration_ref.clone(),
+        metadata,
+    };
+    validate_observation_envelope(&env)?;
+    Ok(env)
 }
 
 /// Convert a validated image-space [`ObservationEnvelope`] into a legacy [`FrameObservation`].
 pub fn envelope_to_frame_observation(
     env: &ObservationEnvelope,
 ) -> Result<FrameObservation, CoreError> {
+    validate_observation_envelope(env)?;
     if env.coordinate_system == CoordinateSystem::WorldPersonLocal {
         return Err(cverr(
             "coordinate_system 'world_person_local' cannot be converted to FrameObservation",
@@ -1445,6 +1905,94 @@ mod tests {
         assert!(seconds_to_timestamp_ms(f64::NAN).is_err());
         assert_eq!(timestamp_ms_to_seconds(1530).unwrap(), 1.53);
         assert!(timestamp_ms_to_seconds(-1).is_err());
+        // Exact 2^63 ms must be rejected instead of saturating via `as i64`.
+        assert!(seconds_to_timestamp_ms(9_223_372_036_854_775_808.0 / 1000.0).is_err());
+    }
+
+    #[test]
+    fn serialize_rejects_non_finite_structs() {
+        let mut landmarks = BTreeMap::new();
+        landmarks.insert(
+            "nose".to_owned(),
+            Landmark::new(
+                f64::NAN,
+                0.5,
+                Some(0.9),
+                Some(0.9),
+                None,
+                PoseOrigin::Detected,
+            ),
+        );
+        let env = ObservationEnvelope {
+            schema_version: ENVELOPE_SCHEMA_VERSION.to_owned(),
+            session_id: "s1".to_owned(),
+            timestamp_ms: 0,
+            source: ObservationSource {
+                provider: "mediapipe".to_owned(),
+                model_version: "v1".to_owned(),
+                landmark_schema: "compat_19".to_owned(),
+                width: 640,
+                height: 480,
+                model_hash: None,
+                orientation_degrees: 0,
+                mirrored: false,
+                pixel_aspect_ratio: 1.0,
+            },
+            coordinate_system: CoordinateSystem::ImageNormalized,
+            persons: vec![PersonObservation {
+                track_id: Some("p1".to_owned()),
+                detection_id: None,
+                identity: IdentityRecord::default(),
+                pose_origin: PoseOrigin::Detected,
+                landmarks,
+                world_landmarks: None,
+            }],
+            unassigned_detections: Vec::new(),
+            calibration_ref: None,
+            metadata: Map::new(),
+        };
+        assert!(serialize_observation_json(&env).is_err());
+        let seq = ObservationSequence {
+            schema_version: ENVELOPE_SCHEMA_VERSION.to_owned(),
+            session_id: "s1".to_owned(),
+            source: env.source.clone(),
+            observations: vec![env],
+            tracking_policy: ExternalTrackIdPolicy::ValidateAndPreserve,
+            capabilities: None,
+            anchors: Vec::new(),
+        };
+        assert!(serialize_sequence_json(&seq).is_err());
+    }
+
+    #[test]
+    fn tag_pose_origin_and_frame_to_envelope_roundtrip() {
+        let mut pose = BTreeMap::new();
+        pose.insert(
+            "nose".to_owned(),
+            Landmark::new(0.5, 0.4, Some(0.9), Some(0.9), None, PoseOrigin::Detected),
+        );
+        let tagged = tag_pose_origin(&pose, PoseOrigin::Propagated);
+        assert_eq!(tagged["nose"].origin, PoseOrigin::Propagated);
+
+        let frame = FrameObservation {
+            timestamp: 1.25,
+            width: 1280,
+            height: 720,
+            poses: vec![tagged],
+            world_poses: Vec::new(),
+            pose_origins: Vec::new(),
+        };
+        let env = frame_observation_to_envelope(&frame, &FrameToEnvelopeOptions::default())
+            .expect("convert frame");
+        assert_eq!(env.timestamp_ms, 1250);
+        assert_eq!(env.persons[0].pose_origin, PoseOrigin::Propagated);
+        assert_eq!(
+            env.metadata.get("inferred_pose_origin_indices"),
+            Some(&Value::Array(vec![Value::from(0_u64)]))
+        );
+        let roundtrip = envelope_to_frame_observation(&env).expect("roundtrip");
+        assert!(roundtrip.pose_origins.is_empty());
+        assert!((roundtrip.timestamp - 1.25).abs() <= 1e-12);
     }
 
     #[test]

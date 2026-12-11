@@ -1,17 +1,29 @@
 //! PyO3 native extension (`movement_core._native`) for MovementCore (`MC-RUST-001` Stage R2).
 
+use std::collections::BTreeMap;
+
 use movement_core::{
-    CONTRACT_VERSION, CoreError, ENGINE_BACKEND, Landmark, PoseOrigin, VERSION, calculate,
-    envelope_to_frame_observation, infer_pose_origin, normalize_pose_origin,
-    parse_observation_json, parse_sequence_json, pixel, reliable, seconds_to_timestamp_ms,
-    serialize_observation_json, serialize_sequence_json, timestamp_ms_to_seconds,
-    torso_axis_alignment, wrapped, wrapped_i64,
+    CONTRACT_VERSION, CoordinateSystem, CoreError, ENGINE_BACKEND, FrameObservation,
+    FrameToEnvelopeOptions, Landmark, PoseOrigin, VERSION, calculate,
+    envelope_to_frame_observation, frame_observation_to_envelope, infer_pose_origin,
+    normalize_pose_origin, parse_observation_json, parse_sequence_json, pixel, reliable,
+    seconds_to_timestamp_ms, serialize_observation_json, serialize_sequence_json, tag_pose_origin,
+    timestamp_ms_to_seconds, torso_axis_alignment, wrapped, wrapped_i64,
 };
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 type LandmarkTuple = (f64, f64, Option<f64>, Option<f64>);
+type FullLandmarkEntry = (
+    String,
+    f64,
+    f64,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    String,
+);
 
 fn core_err_to_py(err: CoreError) -> PyErr {
     PyValueError::new_err(err.to_string())
@@ -183,6 +195,45 @@ fn infer_pose_origin_list(origins: Vec<Option<String>>, default: &str) -> String
     infer_pose_origin(&refs, fallback).as_str().to_owned()
 }
 
+/// Stamp every landmark entry in a pose with canonicalized `origin` in Rust.
+#[pyfunction]
+fn tag_pose_origin_entries(
+    entries: Vec<FullLandmarkEntry>,
+    origin: &str,
+) -> PyResult<Vec<FullLandmarkEntry>> {
+    let target = PoseOrigin::parse(origin)
+        .ok_or_else(|| PyValueError::new_err(format!("Unsupported pose_origin: {origin:?}")))?;
+    let mut pose = BTreeMap::new();
+    for (name, x, y, vis, pres, z, orig) in entries {
+        pose.insert(
+            name,
+            Landmark::new(
+                x,
+                y,
+                vis,
+                pres,
+                z,
+                normalize_pose_origin(Some(&orig), PoseOrigin::Detected),
+            ),
+        );
+    }
+    let tagged = tag_pose_origin(&pose, target);
+    Ok(tagged
+        .into_iter()
+        .map(|(name, lm)| {
+            (
+                name,
+                lm.x,
+                lm.y,
+                lm.visibility,
+                lm.presence,
+                lm.z,
+                lm.origin.as_str().to_owned(),
+            )
+        })
+        .collect())
+}
+
 /// Convert non-negative finite seconds into integer milliseconds (round-ties-to-even).
 #[pyfunction]
 fn seconds_to_ms(seconds: f64) -> PyResult<i64> {
@@ -209,6 +260,49 @@ fn validate_observation_json(payload: &str, strict: bool) -> PyResult<String> {
 fn validate_sequence_json(payload: &str, strict: bool) -> PyResult<String> {
     let seq = parse_sequence_json(payload, strict).map_err(core_err_to_py)?;
     serialize_sequence_json(&seq).map_err(core_err_to_py)
+}
+
+/// Adapt a legacy `FrameObservation` JSON payload into a validated `ObservationEnvelope` JSON string in Rust.
+#[pyfunction]
+#[pyo3(signature = (
+    payload,
+    session_id="legacy",
+    provider="legacy",
+    model_version="unknown",
+    landmark_schema="compat_19",
+    model_hash=None,
+    coordinate_system="image_normalized",
+    calibration_ref=None
+))]
+#[allow(clippy::too_many_arguments)]
+fn frame_json_to_envelope_json(
+    payload: &str,
+    session_id: &str,
+    provider: &str,
+    model_version: &str,
+    landmark_schema: &str,
+    model_hash: Option<&str>,
+    coordinate_system: &str,
+    calibration_ref: Option<&str>,
+) -> PyResult<String> {
+    let cs = CoordinateSystem::parse(coordinate_system).ok_or_else(|| {
+        PyValueError::new_err(format!(
+            "frame_observation_to_envelope only supports coordinate_system='image_normalized' (got {coordinate_system:?})"
+        ))
+    })?;
+    let frame: FrameObservation = serde_json::from_str(payload)
+        .map_err(|e| PyValueError::new_err(format!("Invalid FrameObservation payload: {e}")))?;
+    let opts = FrameToEnvelopeOptions {
+        session_id: session_id.to_owned(),
+        provider: provider.to_owned(),
+        model_version: model_version.to_owned(),
+        landmark_schema: landmark_schema.to_owned(),
+        model_hash: model_hash.map(str::to_owned),
+        coordinate_system: cs,
+        calibration_ref: calibration_ref.map(str::to_owned),
+    };
+    let env = frame_observation_to_envelope(&frame, &opts).map_err(core_err_to_py)?;
+    serialize_observation_json(&env).map_err(core_err_to_py)
 }
 
 /// Validate an `ObservationEnvelope` JSON payload and convert to `FrameObservation` JSON in Rust.
@@ -239,10 +333,12 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(torso_axis_alignment_xy, m)?)?;
     m.add_function(wrap_pyfunction!(normalize_pose_origin_str, m)?)?;
     m.add_function(wrap_pyfunction!(infer_pose_origin_list, m)?)?;
+    m.add_function(wrap_pyfunction!(tag_pose_origin_entries, m)?)?;
     m.add_function(wrap_pyfunction!(seconds_to_ms, m)?)?;
     m.add_function(wrap_pyfunction!(ms_to_seconds, m)?)?;
     m.add_function(wrap_pyfunction!(validate_observation_json, m)?)?;
     m.add_function(wrap_pyfunction!(validate_sequence_json, m)?)?;
+    m.add_function(wrap_pyfunction!(frame_json_to_envelope_json, m)?)?;
     m.add_function(wrap_pyfunction!(envelope_json_to_frame_json, m)?)?;
     m.add_function(wrap_pyfunction!(backend_info, m)?)?;
     Ok(())

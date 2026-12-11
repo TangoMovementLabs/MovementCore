@@ -14,12 +14,14 @@ use thiserror::Error;
 
 pub use contracts::{
     CONTRACT_VERSION, CoordinateSystem, ENVELOPE_SCHEMA_VERSION, ExternalTrackIdPolicy,
-    FrameObservation, IdentityRecord, IdentityState, LANDMARK_PROFILE_COMPAT_19,
-    LANDMARK_PROFILE_MEDIAPIPE_33, Landmark, ManualAnchor, ObservationEnvelope,
-    ObservationSequence, ObservationSource, PersonObservation, PoseOrigin, ProviderCapabilities,
-    QualityResult, VISUAL_EVIDENCE_METHODS, envelope_to_frame_observation, infer_pose_origin,
-    normalize_pose_origin, parse_observation_json, parse_sequence_json, seconds_to_timestamp_ms,
-    serialize_observation_json, serialize_sequence_json, timestamp_ms_to_seconds,
+    FrameObservation, FrameToEnvelopeOptions, IdentityRecord, IdentityState,
+    LANDMARK_PROFILE_COMPAT_19, LANDMARK_PROFILE_MEDIAPIPE_33, Landmark, ManualAnchor,
+    ObservationEnvelope, ObservationSequence, ObservationSource, PersonObservation, PoseOrigin,
+    ProviderCapabilities, QualityResult, VISUAL_EVIDENCE_METHODS, envelope_to_frame_observation,
+    frame_observation_to_envelope, infer_pose_origin, normalize_pose_origin,
+    parse_observation_json, parse_sequence_json, seconds_to_timestamp_ms,
+    serialize_observation_json, serialize_sequence_json, tag_pose_origin, timestamp_ms_to_seconds,
+    validate_observation_envelope, validate_observation_sequence,
 };
 pub use geometry::{
     SagittalAngles, TorsoAxisAlignment, calculate, pixel, torso_axis_alignment, wrapped,

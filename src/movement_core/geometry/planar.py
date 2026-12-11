@@ -32,13 +32,20 @@ def wrapped(angle: SupportsIndex | float) -> int | float:
     return cast(int | float, _NATIVE.wrapped_deg(angle))
 
 
+def _as_2d_point(point: np.ndarray) -> tuple[float, float]:
+    arr = np.asarray(point, dtype=float)
+    if arr.ndim != 1 or arr.shape[0] != 2 or not bool(np.isfinite(arr).all()):
+        raise ValueError("Nonfinite or degenerate geometry")
+    return (float(arr[0]), float(arr[1]))
+
+
 def calculate(
     ear: np.ndarray, shoulder: np.ndarray, hip: np.ndarray, facing: str
 ) -> dict[str, float]:
     """Compute head-forward ratio, head inclination, and trunk inclination from 2D y-up vectors."""
-    ear_xy = (float(ear[0]), float(ear[1]))
-    shoulder_xy = (float(shoulder[0]), float(shoulder[1]))
-    hip_xy = (float(hip[0]), float(hip[1]))
+    ear_xy = _as_2d_point(ear)
+    shoulder_xy = _as_2d_point(shoulder)
+    hip_xy = _as_2d_point(hip)
     head_forward, head_inclination, trunk_inclination = _NATIVE.calculate_angles(
         ear_xy, shoulder_xy, hip_xy, str(facing)
     )

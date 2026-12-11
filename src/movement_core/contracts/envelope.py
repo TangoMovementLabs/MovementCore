@@ -24,6 +24,7 @@ from .pose import (
     FrameObservation,
     Landmark,
     PoseOrigin,
+    normalize_pose_origin,
 )
 from .profiles import (
     CoordinateSystem,
@@ -116,12 +117,25 @@ def timestamp_ms_to_seconds(timestamp_ms: int) -> float:
         raise ContractValidationError("timestamp_ms must be an integer")
     try:
         return float(_NATIVE.ms_to_seconds(timestamp_ms))
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         raise ContractValidationError(str(exc)) from exc
 
 
-def _check_json_safe(value: Any, path: str) -> Any:
-    """Verify Python-only types (bytes, non-str dict keys, non-finite floats) before JSON bridge."""
+_MAX_JSON_BRIDGE_DEPTH = 64
+
+
+def _check_json_safe(
+    value: Any,
+    path: str,
+    *,
+    depth: int = 0,
+    seen: set[int] | None = None,
+) -> Any:
+    """Verify Python-only types, nesting depth, and cycles before the JSON bridge."""
+    if depth > _MAX_JSON_BRIDGE_DEPTH:
+        raise ContractValidationError(
+            f"{path} exceeds maximum nesting depth ({_MAX_JSON_BRIDGE_DEPTH})"
+        )
     if value is None or isinstance(value, (bool, str, int)):
         return value
     if isinstance(value, (bytes, bytearray, memoryview)):
@@ -131,14 +145,33 @@ def _check_json_safe(value: Any, path: str) -> Any:
             raise ContractValidationError(f"{path} must not contain non-finite float")
         return value
     if isinstance(value, (list, tuple)):
-        return [_check_json_safe(item, f"{path}[{i}]") for i, item in enumerate(value)]
+        active = seen if seen is not None else set()
+        obj_id = id(value)
+        if obj_id in active:
+            raise ContractValidationError(f"{path} contains a cyclic reference")
+        active.add(obj_id)
+        try:
+            return [
+                _check_json_safe(item, f"{path}[{i}]", depth=depth + 1, seen=active)
+                for i, item in enumerate(value)
+            ]
+        finally:
+            active.discard(obj_id)
     if isinstance(value, Mapping):
-        out: dict[str, Any] = {}
-        for k, v in value.items():
-            if not isinstance(k, str):
-                raise ContractValidationError(f"{path} keys must be strings")
-            out[k] = _check_json_safe(v, f"{path}.{k}")
-        return out
+        active = seen if seen is not None else set()
+        obj_id = id(value)
+        if obj_id in active:
+            raise ContractValidationError(f"{path} contains a cyclic reference")
+        active.add(obj_id)
+        try:
+            out: dict[str, Any] = {}
+            for k, v in value.items():
+                if not isinstance(k, str):
+                    raise ContractValidationError(f"{path} keys must be strings")
+                out[k] = _check_json_safe(v, f"{path}.{k}", depth=depth + 1, seen=active)
+            return out
+        finally:
+            active.discard(obj_id)
     raise ContractValidationError(f"{path} contains non-JSON value of type {type(value).__name__}")
 
 
@@ -489,6 +522,20 @@ def sequence_from_json(payload: str, *, strict: bool = True) -> ObservationSeque
     return _sequence_from_validated(json.loads(canonical))
 
 
+def _frame_to_raw(obs: FrameObservation) -> dict[str, Any]:
+    return {
+        "timestamp": obs.timestamp,
+        "width": obs.width,
+        "height": obs.height,
+        "poses": [_landmark_map_to_raw(pose, f"poses[{i}]") for i, pose in enumerate(obs.poses)],
+        "world_poses": [
+            _landmark_map_to_raw(wp, f"world_poses[{i}]") if wp else {}
+            for i, wp in enumerate(obs.world_poses)
+        ],
+        "pose_origins": [normalize_pose_origin(o) for o in obs.pose_origins],
+    }
+
+
 def frame_observation_to_envelope(
     obs: FrameObservation,
     *,
@@ -500,60 +547,32 @@ def frame_observation_to_envelope(
     coordinate_system: CoordinateSystem = "image_normalized",
     calibration_ref: str | None = None,
 ) -> ObservationEnvelope:
-    """Adapt a legacy ``FrameObservation`` into a validated ``ObservationEnvelope``."""
+    """Adapt a legacy ``FrameObservation`` into a validated ``ObservationEnvelope`` via Rust."""
     if not isinstance(obs, FrameObservation):
         raise ContractValidationError("Expected FrameObservation instance")
-    if coordinate_system != "image_normalized":
-        raise ContractValidationError(
-            "frame_observation_to_envelope only supports coordinate_system='image_normalized'"
-        )
-    persons: list[PersonObservation] = []
-    inferred_indices: list[int] = []
-    for idx, pose in enumerate(obs.poses):
-        if idx >= len(obs.pose_origins):
-            inferred_indices.append(idx)
-        world = (
-            dict(obs.world_poses[idx])
-            if idx < len(obs.world_poses) and obs.world_poses[idx]
-            else None
-        )
-        persons.append(
-            PersonObservation(
-                landmarks=dict(pose),
-                track_id=None,
-                detection_id=f"det-{idx}",
-                identity=IdentityRecord(
-                    status="legacy_unknown",
-                    track_namespace=None,
-                    method="legacy_unverified",
-                    visually_verified=False,
-                ),
-                pose_origin=obs.pose_origin_at(idx),
-                world_landmarks=world,
+    if isinstance(obs.timestamp, bool) or not isinstance(obs.timestamp, (int, float)):
+        raise ContractValidationError("timestamp_seconds must be a finite number")
+    if isinstance(obs.width, bool) or not isinstance(obs.width, int):
+        raise ContractValidationError("source.width must be an integer")
+    if isinstance(obs.height, bool) or not isinstance(obs.height, int):
+        raise ContractValidationError("source.height must be an integer")
+    raw_json = _dumps_checked(_frame_to_raw(obs), "frame_observation")
+    try:
+        canonical = str(
+            _NATIVE.frame_json_to_envelope_json(
+                raw_json,
+                session_id,
+                provider,
+                model_version,
+                landmark_schema,
+                model_hash,
+                coordinate_system,
+                calibration_ref,
             )
         )
-    metadata: dict[str, Any] = (
-        {"inferred_pose_origin_indices": inferred_indices} if inferred_indices else {}
-    )
-    return validate_observation_envelope(
-        ObservationEnvelope(
-            schema_version=ENVELOPE_SCHEMA_VERSION,
-            session_id=session_id,
-            timestamp_ms=seconds_to_timestamp_ms(obs.timestamp),
-            source=ObservationSource(
-                provider=provider,
-                model_version=model_version,
-                landmark_schema=landmark_schema,
-                width=obs.width,
-                height=obs.height,
-                model_hash=model_hash,
-            ),
-            coordinate_system=coordinate_system,
-            persons=tuple(persons),
-            calibration_ref=calibration_ref,
-            metadata=metadata,
-        )
-    )
+    except ValueError as exc:
+        raise ContractValidationError(str(exc)) from exc
+    return _envelope_from_validated(json.loads(canonical))
 
 
 def envelope_to_frame_observation(env: ObservationEnvelope) -> FrameObservation:

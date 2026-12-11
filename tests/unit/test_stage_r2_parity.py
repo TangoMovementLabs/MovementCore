@@ -11,12 +11,14 @@ import pytest
 
 from movement_core import (
     ContractValidationError,
+    FrameObservation,
     Landmark,
     ObservationEnvelope,
     ObservationSource,
     PersonObservation,
     calculate,
     envelope_to_frame_observation,
+    frame_observation_to_envelope,
     infer_pose_origin,
     normalize_pose_origin,
     observation_from_dict,
@@ -25,6 +27,7 @@ from movement_core import (
     reliable,
     seconds_to_timestamp_ms,
     sequence_from_json,
+    tag_pose_origin,
     timestamp_ms_to_seconds,
     torso_axis_alignment,
 )
@@ -75,6 +78,77 @@ def test_stage_r2_timestamp_bankers_rounding_and_bounds() -> None:
         seconds_to_timestamp_ms(-0.001)
     with pytest.raises(ContractValidationError):
         timestamp_ms_to_seconds(-1)
+    # 64-bit integer boundary: 2^63 ms must raise ContractValidationError (no saturation/OverflowError).
+    with pytest.raises(ContractValidationError):
+        seconds_to_timestamp_ms((2**63) / 1000.0)
+    with pytest.raises(ContractValidationError):
+        timestamp_ms_to_seconds(2**63)
+
+
+def test_stage_r2_calculate_rejects_3d_and_nonfinite_inputs() -> None:
+    shoulder = np.array([0.0, 0.0])
+    hip = np.array([0.0, -200.0])
+    with pytest.raises(ValueError, match="Nonfinite or degenerate geometry"):
+        calculate(np.array([0.0, 60.0, np.nan]), shoulder, hip, "right")
+    with pytest.raises(ValueError, match="Nonfinite or degenerate geometry"):
+        calculate(np.array([0.0, 60.0, 1.0]), shoulder, hip, "right")
+
+
+def test_stage_r2_deep_and_cyclic_metadata_rejected_without_recursion_error() -> None:
+    deep: dict[str, Any] = {"leaf": 1}
+    for _ in range(1200):
+        deep = {"nest": deep}
+    with pytest.raises(ContractValidationError, match="nesting depth"):
+        observation_from_dict(
+            {
+                "schema_version": "1.0",
+                "session_id": "s-deep",
+                "timestamp_ms": 0,
+                "source": {
+                    "provider": "mediapipe",
+                    "model_version": "v1",
+                    "landmark_schema": "compat_19",
+                    "width": 640,
+                    "height": 480,
+                },
+                "metadata": deep,
+            }
+        )
+
+    cyclic: dict[str, Any] = {}
+    cyclic["self"] = cyclic
+    with pytest.raises(ContractValidationError, match="cyclic"):
+        observation_from_dict(
+            {
+                "schema_version": "1.0",
+                "session_id": "s-cycle",
+                "timestamp_ms": 0,
+                "source": {
+                    "provider": "mediapipe",
+                    "model_version": "v1",
+                    "landmark_schema": "compat_19",
+                    "width": 640,
+                    "height": 480,
+                },
+                "metadata": cyclic,
+            }
+        )
+
+
+def test_stage_r2_tag_pose_origin_and_frame_to_envelope_in_rust() -> None:
+    pose = {"nose": Landmark(0.5, 0.4, 0.9, 0.9, origin="detected")}
+    tagged = tag_pose_origin(pose, "propagated")
+    assert tagged["nose"].origin == "propagated"
+    assert pose["nose"].origin == "detected"
+
+    frame = FrameObservation(timestamp=1.25, width=1280, height=720, poses=[tagged])
+    env = frame_observation_to_envelope(frame, session_id="s-rust")
+    assert env.timestamp_ms == 1250
+    assert env.persons[0].pose_origin == "propagated"
+    assert env.metadata == {"inferred_pose_origin_indices": [0]}
+    roundtrip = envelope_to_frame_observation(env)
+    assert roundtrip.pose_origins == []
+    assert roundtrip.timestamp == pytest.approx(1.25, abs=1e-12)
 
 
 def test_stage_r2_metadata_depth_limit_and_wire_roundtrip() -> None:
