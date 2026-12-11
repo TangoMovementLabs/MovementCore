@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -39,6 +40,14 @@ def test_native_landmark_and_geometry_smoke_match_facade() -> None:
     assert wrapped(359.0) == -1.0
     assert wrapped(-180.0) == -180.0
     assert wrapped(180.0) == -180.0
+
+    # Exact parity with Python `(a + 180) % 360 - 180` at IEEE-754 rounding boundary.
+    below_neg_180 = math.nextafter(-180.0, -math.inf)
+    assert wrapped(below_neg_180) == (below_neg_180 + 180) % 360 - 180
+
+    # Exact parity with Python int-to-float scaling for dimensions beyond i64::MAX.
+    large_px = pixel(Landmark(0.25, 0.75), 2**63, 480)
+    assert large_px.tolist() == [0.25 * (2**63), -0.75 * 480]
 
 
 def test_missing_native_extension_raises_actionable_import_error(

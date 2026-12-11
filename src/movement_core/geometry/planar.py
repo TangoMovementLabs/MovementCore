@@ -19,7 +19,7 @@ _NATIVE = load_native()
 
 def pixel(p: Landmark, width: int, height: int) -> np.ndarray:
     """Map normalized image landmark ``p`` to y-up pixel coordinates ``(x * width, -y * height)``."""
-    px, py = _NATIVE.pixel_xy(float(p.x), float(p.y), int(width), int(height))
+    px, py = _NATIVE.pixel_xy(float(p.x), float(p.y), float(width), float(height))
     return np.array([px, py], dtype=float)
 
 

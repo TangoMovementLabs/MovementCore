@@ -125,21 +125,17 @@ impl Landmark {
 
 /// Convert normalized image `(x, y)` into y-up pixel coordinates `[x * width, -y * height]`.
 #[must_use]
-pub fn pixel(landmark: &Landmark, width: i64, height: i64) -> [f64; 2] {
-    [landmark.x * (width as f64), -landmark.y * (height as f64)]
+pub fn pixel(landmark: &Landmark, width: f64, height: f64) -> [f64; 2] {
+    [landmark.x * width, -landmark.y * height]
 }
 
-/// Wrap an angle in degrees into the half-open interval `[-180.0, 180.0)`.
-///
-/// Matches Python `(angle + 180.0) % 360.0 - 180.0` using IEEE-754 `f64`.
+/// Wrap an angle in degrees matching Python `(angle + 180.0) % 360.0 - 180.0` in IEEE-754 `f64`.
 #[must_use]
 pub fn wrapped(angle: f64) -> f64 {
     if !angle.is_finite() {
         return f64::NAN;
     }
-    let rem = (angle + 180.0).rem_euclid(360.0);
-    let clamped = if rem >= 360.0 { 0.0 } else { rem };
-    clamped - 180.0
+    (angle + 180.0).rem_euclid(360.0) - 180.0
 }
 
 #[cfg(test)]
@@ -149,10 +145,15 @@ mod tests {
     #[test]
     fn pixel_matches_slice1_golden_vectors() {
         let cases = [
-            ((0.0, 0.0), (640, 480), [0.0, 0.0]),
-            ((1.0, 1.0), (640, 480), [640.0, -480.0]),
-            ((0.25, 0.75), (640, 480), [160.0, -360.0]),
-            ((0.25, 0.75), (1280, 720), [320.0, -540.0]),
+            ((0.0, 0.0), (640.0, 480.0), [0.0, 0.0]),
+            ((1.0, 1.0), (640.0, 480.0), [640.0, -480.0]),
+            ((0.25, 0.75), (640.0, 480.0), [160.0, -360.0]),
+            ((0.25, 0.75), (1280.0, 720.0), [320.0, -540.0]),
+            (
+                (0.25, 0.75),
+                (9223372036854775808.0, 480.0),
+                [2.305843009213694e18, -360.0],
+            ),
         ];
         for ((x, y), (w, h), expected) in cases {
             let lm = Landmark::new(x, y, Some(0.95), Some(0.95), None, PoseOrigin::Detected);
@@ -188,6 +189,10 @@ mod tests {
             );
             assert!((-180.0..180.0).contains(&actual));
         }
+
+        // Exact IEEE-754 parity with Python `(a + 180) % 360 - 180` for nextafter(-180.0, -inf).
+        let below_neg_180 = (-180.0_f64).next_down();
+        assert_eq!(wrapped(below_neg_180), 180.0);
     }
 
     #[test]

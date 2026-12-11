@@ -42,7 +42,7 @@
 | Python lint | `uv run --no-sync ruff check src tests` | `0` | `PASSED` (`All checks passed!`) |
 | Python typecheck | `uv run --no-sync mypy src` | `0` | `PASSED` (`no issues found in 37 source files`) |
 | Python unit suite | `uv run --no-sync pytest -q` | `0` | `PASSED` (`156 passed in 1.16s`, including `3` new tests in `tests/unit/test_native_spike.py`) |
-| Wheel + sdist build | `uv run --no-sync maturin build --release --locked --sdist --out dist` | `0` | `PASSED`: `movement_core-0.2.0-cp311-abi3-win_amd64.whl` (`214,937` bytes, SHA-256 `0DBC97EC90AFD65196F084710F12F6CAAB3ED1C36F514A69ED986DD28DD95D4F`) built from `movement_core-0.2.0.tar.gz` (`468,192` bytes, SHA-256 `5812648AA840A9FFA9D74A5C70E17892EFD95EB981378C791BE5EF97A5517452`) |
+| Wheel + sdist build | `uv run --no-sync maturin build --release --locked --sdist --out dist` | `0` | `PASSED`: `movement_core-0.2.0-cp311-abi3-win_amd64.whl` (`214,961` bytes, SHA-256 `52B11FC0264A381B4835D2448E8F7FEEC0FF30560FC548B6B685B15C45E10669`) built from `movement_core-0.2.0.tar.gz` (`139,442` bytes, SHA-256 `84914F23090E14D69EF0FCE4651F2D8C90CF61CE7DD133B22088827E4C0A183C`) |
 | Wheel/sdist metadata | PEP 639 + contents assertion script | `0` | `PASSED` (`WHEEL_AND_SDIST_METADATA_OK`: `py.typed`, `_native.pyd`, `licenses/LICENSE`, `licenses/NOTICE`, `License-Expression: Apache-2.0`, zero `.gitkeep`, full Rust workspace in sdist) |
 | Isolated CPython 3.11 venv install | Clean `uv venv --python 3.11` outside checkout | `0` | `PASSED` (`ISOLATED_WHEEL_OK rust 0.2.0 _native.pyd`) |
 | PyInstaller desktop packaging proof | `PyInstaller 6.17.0 --onedir --copy-metadata movement-core` + run standalone `.exe` outside checkout | `0` | `PASSED` (`PYINSTALLER_NATIVE_SMOKE_OK rust 0.2.0 _native.pyd`; bundled `_internal\movement_core\_native.pyd` `276,480` bytes with zero custom hooks) |
@@ -80,8 +80,8 @@ tests_failed_or_skipped:
   - "macOS arm64 and Linux x86_64 native wheel builds: NOT RUN locally (covered by GitHub Actions matrix on PR)"
 parity_differences: []
 artifacts_and_hashes:
-  - "movement_core-0.2.0-cp311-abi3-win_amd64.whl (214937 bytes): 0DBC97EC90AFD65196F084710F12F6CAAB3ED1C36F514A69ED986DD28DD95D4F"
-  - "movement_core-0.2.0.tar.gz (468192 bytes): 5812648AA840A9FFA9D74A5C70E17892EFD95EB981378C791BE5EF97A5517452"
+  - "movement_core-0.2.0-cp311-abi3-win_amd64.whl (214961 bytes): 52B11FC0264A381B4835D2448E8F7FEEC0FF30560FC548B6B685B15C45E10669"
+  - "movement_core-0.2.0.tar.gz (139442 bytes): 84914F23090E14D69EF0FCE4651F2D8C90CF61CE7DD133B22088827E4C0A183C"
 known_limitations:
   - "Stage R1 migrates only the DTO/geometry smoke (NativeLandmark, pixel, wrapped); remaining geometry, contracts, tracking, metrics, temporal, calibration, and pipelines migrate in R2–R6"
   - "Local packaging proof ran on Windows x86_64; macOS/Linux wheel builds verify via CI"

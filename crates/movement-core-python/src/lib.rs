@@ -41,7 +41,7 @@ impl NativeLandmark {
         }
     }
 
-    fn pixel_xy(&self, width: i64, height: i64) -> (f64, f64) {
+    fn pixel_xy(&self, width: f64, height: f64) -> (f64, f64) {
         let lm = Landmark::new(
             self.x,
             self.y,
@@ -57,7 +57,7 @@ impl NativeLandmark {
 
 /// Convert normalized `(x, y)` into y-up pixel coordinates `(x * width, -y * height)`.
 #[pyfunction]
-fn pixel_xy(x: f64, y: f64, width: i64, height: i64) -> (f64, f64) {
+fn pixel_xy(x: f64, y: f64, width: f64, height: f64) -> (f64, f64) {
     let lm = Landmark::new(x, y, None, None, None, PoseOrigin::Detected);
     let [px, py] = pixel(&lm, width, height);
     (px, py)
