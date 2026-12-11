@@ -548,7 +548,7 @@ pub struct TrackCandidate {
     pub detection_id: String,
     #[serde(with = "serde_landmark_map_nonfinite")]
     pub landmarks: BTreeMap<String, Landmark>,
-    #[serde(with = "serde_opt_landmark_map_nonfinite")]
+    #[serde(default, with = "serde_opt_landmark_map_nonfinite")]
     pub world_landmarks: Option<BTreeMap<String, Landmark>>,
     pub hip_norm: Option<[f64; 2]>,
     pub hip_px: Option<[f64; 2]>,
@@ -586,7 +586,7 @@ pub struct AssignmentTrace {
     pub candidate_costs: BTreeMap<String, BTreeMap<String, f64>>,
     pub chosen_assignments: BTreeMap<String, String>,
     pub unassigned_detection_ids: Vec<String>,
-    #[serde(with = "serde_opt_f64_nonfinite")]
+    #[serde(default, with = "serde_opt_f64_nonfinite")]
     pub margin: Option<f64>,
     pub shot_cut: bool,
     pub identity_break: bool,
@@ -602,9 +602,9 @@ pub struct TrackedObservation {
     pub detection_id: String,
     pub candidate: TrackCandidate,
     pub identity: IdentityRecord,
-    #[serde(with = "serde_opt_f64_nonfinite")]
+    #[serde(default, with = "serde_opt_f64_nonfinite")]
     pub innovation: Option<f64>,
-    #[serde(with = "serde_opt_f64_nonfinite")]
+    #[serde(default, with = "serde_opt_f64_nonfinite")]
     pub margin: Option<f64>,
 }
 

@@ -174,5 +174,19 @@ def test_stage_r3_signed_zero_anchors_nonfinite_landmark_extreme_dims_and_neg_ca
     # 4) Extreme negative dimension -(2**63) clamps safely without overflow/panic.
     assert canonical_xy(0.5, 0.5, -(2**63), 480) == pytest.approx((0.5, -239.5), abs=1e-12)
 
-    # 5) Standalone validate_anchors applies min cap 64 even for negative max_history_frames.
+    # 5) Standalone validate_anchors applies min cap 64 for negative and accepts 2**63+.
     assert SessionTracker.validate_anchors([], max_history_frames=-1) == []
+    assert SessionTracker.validate_anchors([], max_history_frames=2**63) == []
+
+    # 6) Omitted optional fields (e.g. world_landmarks) in TrackCandidate JSON default to None.
+    native = load_native()
+    cand_json_omitted = (
+        '[{"detection_index":0,"detection_id":"det-0",'
+        '"landmarks":{"left_hip":{"x":0.4,"y":0.6,"visibility":0.9,"presence":0.9},'
+        '"right_hip":{"x":0.6,"y":0.6,"visibility":0.9,"presence":0.9}},'
+        '"hip_norm":[0.5,0.6],"hip_px":[319.5,-287.4],"shoulder_px":null,'
+        '"torso_length_px":null,"hip_eligible":true,"torso_eligible":false,'
+        '"head_eligible":false,"bbox":[0.4,0.6,0.6,0.6],"confidence":0.9,"pose_origin":"detected"}]'
+    )
+    filtered_json = native.filter_and_deduplicate_candidates_json(cand_json_omitted, 640, 480)
+    assert '"world_landmarks":null' in filtered_json

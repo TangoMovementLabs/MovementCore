@@ -353,12 +353,35 @@ fn validate_tracking_config_json(payload: &str) -> PyResult<String> {
 
 /// Validate and canonically sort a `Vec<TrackAnchor>` JSON payload in Rust.
 #[pyfunction]
-#[pyo3(signature = (payload, max_history_frames=Some(4096)))]
-fn validate_anchors_json(payload: &str, max_history_frames: Option<i64>) -> PyResult<String> {
+#[pyo3(signature = (payload, max_history_frames=None))]
+fn validate_anchors_json(
+    payload: &str,
+    max_history_frames: Option<&Bound<'_, PyAny>>,
+) -> PyResult<String> {
     check_json_size(payload, "TrackAnchor list")?;
     let anchors: Vec<TrackAnchor> = serde_json::from_str(payload)
         .map_err(|e| PyValueError::new_err(format!("Invalid TrackAnchor JSON: {e}")))?;
-    let effective_cap = max_history_frames.map(|m| m.max(64) as usize);
+    let effective_cap: Option<usize> = match max_history_frames {
+        None => None,
+        Some(obj) if obj.is_none() => None,
+        Some(obj) => {
+            if obj.is_instance_of::<pyo3::types::PyBool>()
+                || !obj.is_instance_of::<pyo3::types::PyInt>()
+            {
+                return Err(PyValueError::new_err(
+                    "max_history_frames must be an int or None",
+                ));
+            }
+            if let Ok(u) = obj.extract::<usize>() {
+                Some(u.max(64))
+            } else if obj.lt(0_i64)? {
+                Some(64)
+            } else {
+                // Positive integer > usize::MAX cannot be exceeded by an in-memory Vec.
+                None
+            }
+        }
+    };
     let validated = validate_anchors(&anchors, effective_cap).map_err(core_err_to_py)?;
     serde_json::to_string(&validated)
         .map_err(|e| PyValueError::new_err(format!("Failed to serialize anchors: {e}")))
