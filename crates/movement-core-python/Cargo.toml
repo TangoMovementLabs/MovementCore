@@ -1,0 +1,16 @@
+[package]
+name = "movement-core-python"
+description = "PyO3 in-process Python native extension bridge for MovementCore."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+movement-core = { path = "../movement-core" }
+pyo3 = { workspace = true, features = ["extension-module", "abi3-py311"] }

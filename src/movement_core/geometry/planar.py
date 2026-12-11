@@ -7,21 +7,26 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from typing import cast
 
 import numpy as np
 
+from movement_core._backend import load_native
 from movement_core.contracts import Landmark
 from movement_core.quality import reliable
+
+_NATIVE = load_native()
 
 
 def pixel(p: Landmark, width: int, height: int) -> np.ndarray:
     """Map normalized image landmark ``p`` to y-up pixel coordinates ``(x * width, -y * height)``."""
-    return np.array([p.x * width, -p.y * height], dtype=float)
+    px, py = _NATIVE.pixel_xy(float(p.x), float(p.y), float(width), float(height))
+    return np.array([px, py], dtype=float)
 
 
 def wrapped(angle: float) -> float:
-    """Normalize ``angle`` in degrees into the half-open interval ``[-180, 180)``."""
-    return (angle + 180) % 360 - 180
+    """Normalize ``angle`` in degrees into ``[-180, 180)`` (IEEE-754 boundary rounding may yield ``180.0``)."""
+    return cast(float, _NATIVE.wrapped_deg(angle))
 
 
 def calculate(

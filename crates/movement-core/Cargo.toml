@@ -1,0 +1,18 @@
+[package]
+name = "movement-core"
+description = "Pure Rust, UI-independent movement analysis engine for MovementCore."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -12,6 +12,7 @@
 - [Changelog](../CHANGELOG.md)
 - [Stage 9A Migration Notes](migration-stage9a.md)
 - [Rust Migration Stage R0 Baseline Audit (`MC-RUST-001`)](migration/rust-baseline.md)
+- [Rust Migration Stage R1 Workspace & Wheel Spike](migration/rust-r1-spike.md)
 - [Rust Migration Public API & Private-Access Ledger](migration/rust-api-and-private-access-ledger.md)
 - [Rust Migration Test, Schema & Fixture Inventory](migration/rust-test-and-fixture-report.md)
 - [Rust Migration ADRs (`R01`–`R08`)](adr/ADR-R01-through-R08-rust-migration.md)
