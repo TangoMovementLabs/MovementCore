@@ -6,7 +6,7 @@
 >
 > **Owner:** Antigravity (`AI-003`) | **Independent QA:** Codex (`AI-004`) | **Decision Owner:** Founder
 >
-> **Status:** Complete (awaiting Codex QA sign-off and Founder approval before Stage `R1`; **zero production code changed in R0**)
+> **Status:** Complete — Codex QA (`AI-004`) `APPROVED`; Founder approved `ADR-R01` through `ADR-R08`, parity tolerances, and the platform/rollback matrix on 11 December 2026 (**zero production code changed in R0**)
 
 ---
 
@@ -22,12 +22,10 @@ Key factual findings from Stage R0 source inspection and baseline test runs:
 2. **Real structural coupling identified (dependency swap alone will fail):**
    - `TangoPosture` (`src/tango_posture/core_plugin.py`) subclasses `AnalysisSession` and directly reads/writes **12 private Python internals** (`_evaluators`, `_archived_events`, `_registry`, `_plan`, `_provider`, `_last_timestamp`, `_initial_anchors`, `_closed`, `_cancelled`, `_frame_index`, `_history`, `_ensure_evaluators`) to implement `process_continuous_observation`, segment-aware `pause(reason)`, and `events()`. Stage `R6` must promote these into public Rust `AnalysisSession` APIs and `R7` must convert `TangoAnalysisSession` to composition.
    - `TangoPosture` `Session` passes opaque Python objects (`MetricObservation`, `dict[str, QualityResult]`) through `params` into `TangoPostureMetricPlugin` and `_register_community_observation_fallbacks`. Stage `R4`/`R6` must provide a call-scoped PyO3 parameter + callback bridge without holding Rust locks across Python callbacks and without leaking opaque Python objects into portable wire schemas.
-3. **Escalations requiring Founder action before `R1`/`R7`:**
-   - Approve ADRs [`R01`–`R08`](../adr/ADR-R01-through-R08-rust-migration.md).
-   - Resolve `MovementCore` `v0.2.0` release tag mismatch without rewriting git history (`main` is still `6574351` declaring `0.1.0` while `0.2.0` is on `develop` `8156b56`).
-   - Freeze `TangoPosture` `v0.6.0` installer artifacts (`7000646`) as the official rollback target (local installed Windows app on the workstation is still `0.5.4`).
+3. **Governance & remaining pre-implementation gates:**
+   - **Approved by Founder (11 Dec 2026):** ADRs [`R01`–`R08`](../adr/ADR-R01-through-R08-rust-migration.md), parity tolerances (Section 5), and platform/rollback matrix (Section 7.2).
+   - **Remaining before Stage `R1`/`R7`:** Merge PR `#11` into `develop`, resolve `MovementCore` `v0.2.0` release tag mismatch without rewriting git history (`main` is still `6574351` declaring `0.1.0` while `0.2.0` is on `develop` `8156b56`), freeze `TangoPosture` `v0.6.0` installer artifacts (`7000646`) as the official rollback target (local installed Windows app is still `0.5.4`), install `maturin` and `wasm32-unknown-unknown` target before `R1` execution, and confirm explicit Stage `R1` go-ahead.
    - Note absence of authorised annotated tango/giro video footage (`0` video clips in repos) — keep visual appearance/segmentation/reconciliation gated.
-   - Install `maturin` in dev tooling and add Rust target `wasm32-unknown-unknown` before `R1` execution.
 
 ---
 
@@ -185,7 +183,8 @@ input_commits:
   - "TangoMovementLabs/TangoPosture@93e1223ec4ea657c15b5d90e004ac655a0cef12b (develop, pinned MovementCore@ed8e5d7)"
 output_commits:
   - "Branch docs/mc-rust-r0-freeze-audit (exact commit SHA recorded in PR & QA handover)"
-pull_requests: []
+pull_requests:
+  - "https://github.com/TangoMovementLabs/MovementCore/pull/11"
 tests_run:
   - "MovementCore: uv run --no-sync ruff check src tests (exit 0)"
   - "MovementCore: uv run --no-sync mypy src (exit 0, 35 files)"
@@ -219,6 +218,6 @@ known_limitations:
   - "TangoAnalysisSession depends on 12 private Python AnalysisSession attributes/methods"
   - "Windows sandboxed native MediaPipe/Qt cleanup raises 0xC0000008"
 rollback: "No production code altered in R0; close/revert R0 docs PR without touching main (6574351) or TangoPosture v0.6.0 (7000646)."
-acceptance_status: "pending"
-founder_decision: "pending"
+acceptance_status: "passed"
+founder_decision: "approved"
 ~~~
