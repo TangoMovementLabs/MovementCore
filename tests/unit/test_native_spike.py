@@ -45,6 +45,13 @@ def test_native_landmark_and_geometry_smoke_match_facade() -> None:
     below_neg_180 = math.nextafter(-180.0, -math.inf)
     assert wrapped(below_neg_180) == (below_neg_180 + 180) % 360 - 180
 
+    # Exact integer modulo parity beyond 2^53 and i64::MAX.
+    for int_angle in (2**53 + 1, 2**100 + 7, -(2**100) - 7):
+        actual = wrapped(int_angle)
+        expected = (int_angle + 180) % 360 - 180
+        assert actual == expected
+        assert isinstance(actual, int)
+
     # Exact parity with Python int-to-float scaling for dimensions beyond i64::MAX.
     large_px = pixel(Landmark(0.25, 0.75), 2**63, 480)
     assert large_px.tolist() == [0.25 * (2**63), -0.75 * 480]

@@ -18,7 +18,7 @@
 2. **Pure Rust Core Crate (`crates/movement-core`):**
    - `#![forbid(unsafe_code)]`; runtime dependencies strictly `serde` (`1.0.230`) and `thiserror` (`2.0.21`) (`serde_json` in `[dev-dependencies]` for R1 tests only).
    - Zero Python, PyO3, NumPy, OpenCV, MediaPipe, GUI, network, or filesystem dependencies (`cargo tree -p movement-core --locked` verified).
-   - Implements `VERSION`, `CONTRACT_VERSION`, `ENGINE_BACKEND = "rust"`, `CoreError`, `PoseOrigin`, `normalize_pose_origin`, `Landmark`, `pixel`, and `wrapped` (Euclidean modulo matching Python `(angle + 180) % 360 - 180` across `[-180.0, 180.0)`).
+   - Implements `VERSION`, `CONTRACT_VERSION`, `ENGINE_BACKEND = "rust"`, `CoreError`, `PoseOrigin`, `normalize_pose_origin`, `Landmark`, `pixel`, `wrapped_i64`, and `wrapped` (matching Python `(angle + 180) % 360 - 180` across integers and IEEE-754 `f64`, including exact `180.0` rounding for floats immediately below `-180.0`).
 3. **PyO3 + `maturin` Native Extension (`crates/movement-core-python` -> `movement_core._native`):**
    - Built with `pyo3 0.24.2` (`features = ["extension-module", "abi3-py311"]`) and `maturin 1.16.0` (`pyproject.toml` `[build-system]`).
    - Reuses existing `src/movement_core/` path (`python-source = "src"`) to preserve repository scaffold invariants and zero churn on existing modules.
@@ -42,7 +42,7 @@
 | Python lint | `uv run --no-sync ruff check src tests` | `0` | `PASSED` (`All checks passed!`) |
 | Python typecheck | `uv run --no-sync mypy src` | `0` | `PASSED` (`no issues found in 37 source files`) |
 | Python unit suite | `uv run --no-sync pytest -q` | `0` | `PASSED` (`156 passed in 1.16s`, including `3` new tests in `tests/unit/test_native_spike.py`) |
-| Wheel + sdist build | `uv run --no-sync maturin build --release --locked --sdist --out dist` | `0` | `PASSED`: `movement_core-0.2.0-cp311-abi3-win_amd64.whl` (`214,961` bytes, SHA-256 `52B11FC0264A381B4835D2448E8F7FEEC0FF30560FC548B6B685B15C45E10669`) built from `movement_core-0.2.0.tar.gz` (`139,442` bytes, SHA-256 `84914F23090E14D69EF0FCE4651F2D8C90CF61CE7DD133B22088827E4C0A183C`) |
+| Wheel + sdist build | `uv run --no-sync maturin build --release --locked --sdist --out dist` | `0` | `PASSED`: `movement_core-0.2.0-cp311-abi3-win_amd64.whl` (`215,854` bytes, SHA-256 `B50A8FC225E00DD293F7E00A06C1FE3C62030D656D7B905201D4750A9393B8F8`) built from `movement_core-0.2.0.tar.gz` (`140,105` bytes, SHA-256 `20DEEF17D376C76F519709A5061F21D9EDA3580EF62016E7C28DB501780893E1`) |
 | Wheel/sdist metadata | PEP 639 + contents assertion script | `0` | `PASSED` (`WHEEL_AND_SDIST_METADATA_OK`: `py.typed`, `_native.pyd`, `licenses/LICENSE`, `licenses/NOTICE`, `License-Expression: Apache-2.0`, zero `.gitkeep`, full Rust workspace in sdist) |
 | Isolated CPython 3.11 venv install | Clean `uv venv --python 3.11` outside checkout | `0` | `PASSED` (`ISOLATED_WHEEL_OK rust 0.2.0 _native.pyd`) |
 | PyInstaller desktop packaging proof | `PyInstaller 6.17.0 --onedir --copy-metadata movement-core` + run standalone `.exe` outside checkout | `0` | `PASSED` (`PYINSTALLER_NATIVE_SMOKE_OK rust 0.2.0 _native.pyd`; bundled `_internal\movement_core\_native.pyd` `276,480` bytes with zero custom hooks) |
@@ -80,8 +80,8 @@ tests_failed_or_skipped:
   - "macOS arm64 and Linux x86_64 native wheel builds: NOT RUN locally (covered by GitHub Actions matrix on PR)"
 parity_differences: []
 artifacts_and_hashes:
-  - "movement_core-0.2.0-cp311-abi3-win_amd64.whl (214961 bytes): 52B11FC0264A381B4835D2448E8F7FEEC0FF30560FC548B6B685B15C45E10669"
-  - "movement_core-0.2.0.tar.gz (139442 bytes): 84914F23090E14D69EF0FCE4651F2D8C90CF61CE7DD133B22088827E4C0A183C"
+  - "movement_core-0.2.0-cp311-abi3-win_amd64.whl (215854 bytes): B50A8FC225E00DD293F7E00A06C1FE3C62030D656D7B905201D4750A9393B8F8"
+  - "movement_core-0.2.0.tar.gz (140105 bytes): 20DEEF17D376C76F519709A5061F21D9EDA3580EF62016E7C28DB501780893E1"
 known_limitations:
   - "Stage R1 migrates only the DTO/geometry smoke (NativeLandmark, pixel, wrapped); remaining geometry, contracts, tracking, metrics, temporal, calibration, and pipelines migrate in R2–R6"
   - "Local packaging proof ran on Windows x86_64; macOS/Linux wheel builds verify via CI"

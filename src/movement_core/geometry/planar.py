@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from typing import cast
 
 import numpy as np
 
@@ -24,8 +25,8 @@ def pixel(p: Landmark, width: int, height: int) -> np.ndarray:
 
 
 def wrapped(angle: float) -> float:
-    """Normalize ``angle`` in degrees into the half-open interval ``[-180, 180)``."""
-    return float(_NATIVE.wrapped_deg(float(angle)))
+    """Normalize ``angle`` in degrees into ``[-180, 180)`` (IEEE-754 boundary rounding may yield ``180.0``)."""
+    return cast(float, _NATIVE.wrapped_deg(angle))
 
 
 def calculate(

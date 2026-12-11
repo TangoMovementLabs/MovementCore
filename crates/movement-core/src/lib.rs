@@ -129,6 +129,12 @@ pub fn pixel(landmark: &Landmark, width: f64, height: f64) -> [f64; 2] {
     [landmark.x * width, -landmark.y * height]
 }
 
+/// Wrap an integer angle in degrees into `[-180, 180)` without overflow.
+#[must_use]
+pub fn wrapped_i64(angle: i64) -> i64 {
+    (angle.rem_euclid(360) + 180).rem_euclid(360) - 180
+}
+
 /// Wrap an angle in degrees matching Python `(angle + 180.0) % 360.0 - 180.0` in IEEE-754 `f64`.
 #[must_use]
 pub fn wrapped(angle: f64) -> f64 {
@@ -191,8 +197,15 @@ mod tests {
         }
 
         // Exact IEEE-754 parity with Python `(a + 180) % 360 - 180` for nextafter(-180.0, -inf).
-        let below_neg_180 = (-180.0_f64).next_down();
+        // Use bit manipulation for MSRV 1.85 compatibility (f64::next_down stabilized in 1.86).
+        let below_neg_180 = f64::from_bits((-180.0_f64).to_bits() + 1);
+        assert!(below_neg_180 < -180.0);
         assert_eq!(wrapped(below_neg_180), 180.0);
+
+        // Exact integer modulo beyond 2^53 precision and near i64 bounds.
+        assert_eq!(wrapped_i64((1_i64 << 53) + 1), 33);
+        assert_eq!(wrapped_i64(i64::MAX), 7);
+        assert_eq!(wrapped_i64(i64::MIN), -8);
     }
 
     #[test]

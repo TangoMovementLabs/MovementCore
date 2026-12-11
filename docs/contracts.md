@@ -29,7 +29,7 @@
    - Scales normalized midpoints of `(left_shoulder, right_shoulder)` and `(left_hip, right_hip)` by `(width - 1, height - 1)` to match screen-space overlay rendering.
    - Returns `(tilt_degrees, shoulder_midpoint, hip_midpoint)` where `tilt_degrees` is measured from image-up, positive toward camera-right, or `None` if `width <= 1`, `height <= 1`, any of the four torso landmarks fails `reliable(lm, confidence)`, or projected torso length `< 1.0` pixel.
 5. **`wrapped(angle)`:**
-   - Normalizes `angle` (degrees) into the half-open interval `[-180.0, 180.0)` via `(angle + 180) % 360 - 180`.
+   - Normalizes `angle` (degrees) via `(angle + 180) % 360 - 180` into `[-180.0, 180.0)` mathematically (exact integer modulo for `int` inputs; for floats immediately below `-180.0` such as `math.nextafter(-180.0, -math.inf)`, IEEE-754 modulo rounding yields `180.0`).
 
 ## 3. Timebase, Multi-Person & Provenance
 

@@ -2,9 +2,11 @@
 
 use movement_core::{
     CONTRACT_VERSION, ENGINE_BACKEND, Landmark, PoseOrigin, VERSION, normalize_pose_origin, pixel,
-    wrapped,
+    wrapped, wrapped_i64,
 };
+use pyo3::IntoPyObjectExt;
 use pyo3::prelude::*;
+use pyo3::types::PyInt;
 
 /// Immutable native landmark DTO smoke class exposed from Rust.
 #[pyclass(frozen, get_all)]
@@ -63,10 +65,22 @@ fn pixel_xy(x: f64, y: f64, width: f64, height: f64) -> (f64, f64) {
     (px, py)
 }
 
-/// Wrap an angle in degrees into `[-180.0, 180.0)`.
+/// Wrap an angle in degrees matching Python `(angle + 180) % 360 - 180`.
+///
+/// Preserves exact integer modulo semantics for Python `int` inputs (including values
+/// beyond `2^53` and `i64::MAX`) and IEEE-754 `f64` semantics for floats.
 #[pyfunction]
-fn wrapped_deg(angle: f64) -> f64 {
-    wrapped(angle)
+fn wrapped_deg(py: Python<'_>, angle: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
+    if angle.is_instance_of::<PyInt>() {
+        let reduced: i64 = if let Ok(v) = angle.extract::<i64>() {
+            v
+        } else {
+            angle.rem(360_i64)?.extract::<i64>()?
+        };
+        return wrapped_i64(reduced).into_py_any(py);
+    }
+    let f = angle.extract::<f64>()?;
+    wrapped(f).into_py_any(py)
 }
 
 /// Normalize an optional pose provenance string into a canonical `PoseOrigin` string.
