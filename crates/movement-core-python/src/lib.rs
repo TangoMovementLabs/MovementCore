@@ -6,7 +6,6 @@ use movement_core::{
 };
 use pyo3::IntoPyObjectExt;
 use pyo3::prelude::*;
-use pyo3::types::PyInt;
 
 /// Immutable native landmark DTO smoke class exposed from Rust.
 #[pyclass(frozen, get_all)]
@@ -67,15 +66,17 @@ fn pixel_xy(x: f64, y: f64, width: f64, height: f64) -> (f64, f64) {
 
 /// Wrap an angle in degrees matching Python `(angle + 180) % 360 - 180`.
 ///
-/// Preserves exact integer modulo semantics for Python `int` inputs (including values
-/// beyond `2^53` and `i64::MAX`) and IEEE-754 `f64` semantics for floats.
+/// Preserves exact integer modulo semantics for all Python `__index__` integer types
+/// (`int`, `bool`, NumPy integer scalars including `np.int64`/`np.uint64` beyond `2^53`)
+/// and IEEE-754 `f64` semantics for floats.
 #[pyfunction]
 fn wrapped_deg(py: Python<'_>, angle: &Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
-    if angle.is_instance_of::<PyInt>() {
-        let reduced: i64 = if let Ok(v) = angle.extract::<i64>() {
+    if angle.hasattr("__index__")? {
+        let py_int = angle.call_method0("__index__")?;
+        let reduced: i64 = if let Ok(v) = py_int.extract::<i64>() {
             v
         } else {
-            angle.rem(360_i64)?.extract::<i64>()?
+            py_int.rem(360_i64)?.extract::<i64>()?
         };
         return wrapped_i64(reduced).into_py_any(py);
     }

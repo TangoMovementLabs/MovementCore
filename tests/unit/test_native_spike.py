@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
 import movement_core
@@ -45,10 +46,16 @@ def test_native_landmark_and_geometry_smoke_match_facade() -> None:
     below_neg_180 = math.nextafter(-180.0, -math.inf)
     assert wrapped(below_neg_180) == (below_neg_180 + 180) % 360 - 180
 
-    # Exact integer modulo parity beyond 2^53 and i64::MAX.
-    for int_angle in (2**53 + 1, 2**100 + 7, -(2**100) - 7):
-        actual = wrapped(int_angle)
-        expected = (int_angle + 180) % 360 - 180
+    # Exact integer modulo parity beyond 2^53 and i64::MAX (built-in int and NumPy integer scalars).
+    for int_angle in (
+        2**53 + 1,
+        2**100 + 7,
+        -(2**100) - 7,
+        np.int64(2**53 + 1),
+        np.uint64(2**63 + 1),
+    ):
+        actual = wrapped(int_angle)  # type: ignore[arg-type]
+        expected = (int(int_angle) + 180) % 360 - 180
         assert actual == expected
         assert isinstance(actual, int)
 
