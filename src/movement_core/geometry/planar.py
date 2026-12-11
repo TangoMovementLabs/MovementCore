@@ -1,19 +1,14 @@
-"""Pure 2D landmark geometry and angle primitives.
-
-Extracted under Apache-2.0 from TangoPostureOpenCommunity (`geometry.py`).
-"""
+"""Pure 2D landmark geometry and angle primitives routed to Rust ``movement_core._native``."""
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping
-from typing import cast
+from typing import SupportsIndex, cast, overload
 
 import numpy as np
 
 from movement_core._backend import load_native
 from movement_core.contracts import Landmark
-from movement_core.quality import reliable
 
 _NATIVE = load_native()
 
@@ -24,29 +19,52 @@ def pixel(p: Landmark, width: int, height: int) -> np.ndarray:
     return np.array([px, py], dtype=float)
 
 
-def wrapped(angle: float) -> float:
+@overload
+def wrapped(angle: SupportsIndex) -> int: ...
+
+
+@overload
+def wrapped(angle: float) -> float: ...
+
+
+def wrapped(angle: SupportsIndex | float) -> int | float:
     """Normalize ``angle`` in degrees into ``[-180, 180)`` (IEEE-754 boundary rounding may yield ``180.0``)."""
-    return cast(float, _NATIVE.wrapped_deg(angle))
+    return cast(int | float, _NATIVE.wrapped_deg(angle))
+
+
+def _as_2d_point(point: np.ndarray) -> tuple[float, float]:
+    arr = np.asarray(point, dtype=float)
+    if arr.ndim != 1 or arr.shape[0] != 2 or not bool(np.isfinite(arr).all()):
+        raise ValueError("Nonfinite or degenerate geometry")
+    return (float(arr[0]), float(arr[1]))
 
 
 def calculate(
     ear: np.ndarray, shoulder: np.ndarray, hip: np.ndarray, facing: str
 ) -> dict[str, float]:
     """Compute head-forward ratio, head inclination, and trunk inclination from 2D y-up vectors."""
-    length = float(np.linalg.norm(shoulder - hip))
-    if not np.isfinite([ear, shoulder, hip]).all() or length <= 0:
-        raise ValueError("Nonfinite or degenerate geometry")
-    t = (shoulder - hip) / length
-    f = 1 if facing == "right" else -1
-    n = f * np.array([t[1], -t[0]])
-    h = ear - shoulder
-    if np.linalg.norm(h) <= 0:
-        raise ValueError("Degenerate shoulder-to-ear segment")
+    ear_xy = _as_2d_point(ear)
+    shoulder_xy = _as_2d_point(shoulder)
+    hip_xy = _as_2d_point(hip)
+    head_forward, head_inclination, trunk_inclination = _NATIVE.calculate_angles(
+        ear_xy, shoulder_xy, hip_xy, str(facing)
+    )
     return {
-        "head_forward": float(h @ n / length),
-        "head_inclination": math.degrees(math.atan2(float(h @ n), float(h @ t))),
-        "trunk_inclination": math.degrees(math.atan2(f * t[0], t[1])),
+        "head_forward": float(head_forward),
+        "head_inclination": float(head_inclination),
+        "trunk_inclination": float(trunk_inclination),
     }
+
+
+def _pack_landmark(lm: Landmark | None) -> tuple[float, float, float | None, float | None] | None:
+    if lm is None:
+        return None
+    return (
+        float(lm.x),
+        float(lm.y),
+        None if lm.visibility is None else float(lm.visibility),
+        None if lm.presence is None else float(lm.presence),
+    )
 
 
 def torso_axis_alignment(
@@ -62,15 +80,16 @@ def torso_axis_alignment(
     All four landmarks must be reliable; do not substitute a limb or the head when
     a shoulder/hip is occluded during a turn.
     """
-    names = ("left_shoulder", "right_shoulder", "left_hip", "right_hip")
-    if width <= 1 or height <= 1 or not all(reliable(pose.get(k), confidence) for k in names):
+    res = _NATIVE.torso_axis_alignment_xy(
+        _pack_landmark(pose.get("left_shoulder")),
+        _pack_landmark(pose.get("right_shoulder")),
+        _pack_landmark(pose.get("left_hip")),
+        _pack_landmark(pose.get("right_hip")),
+        float(width),
+        float(height),
+        float(confidence),
+    )
+    if res is None:
         return None
-    ls, rs, lh, rh = (pose[k] for k in names)
-    shoulder = Landmark((ls.x + rs.x) / 2, (ls.y + rs.y) / 2)
-    hip = Landmark((lh.x + rh.x) / 2, (lh.y + rh.y) / 2)
-    # Match the pixel mapping used by screen-space rendering, including non-square frames.
-    dx = (shoulder.x - hip.x) * (width - 1)
-    dy = (hip.y - shoulder.y) * (height - 1)
-    if math.hypot(dx, dy) < 1.0:
-        return None
-    return math.degrees(math.atan2(dx, dy)), shoulder, hip
+    tilt_deg, sh_x, sh_y, hip_x, hip_y = res
+    return float(tilt_deg), Landmark(float(sh_x), float(sh_y)), Landmark(float(hip_x), float(hip_y))

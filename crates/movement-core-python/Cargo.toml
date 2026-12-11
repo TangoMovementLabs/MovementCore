@@ -14,3 +14,4 @@ crate-type = ["cdylib"]
 [dependencies]
 movement-core = { path = "../movement-core" }
 pyo3 = { workspace = true, features = ["extension-module", "abi3-py311"] }
+serde_json.workspace = true

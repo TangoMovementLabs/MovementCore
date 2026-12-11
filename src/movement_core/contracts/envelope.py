@@ -1,116 +1,40 @@
-"""Versioned wire contracts, strict validation, and base-only landmark ingestion."""
+"""Versioned wire contracts, strict validation, and base-only landmark ingestion.
+
+All wire validation, strict/lenient JSON parsing, timestamp conversion, and coordinate-space
+conversion execute in Rust via ``movement_core._native`` (``MC-RUST-001`` Stage R2).
+"""
 
 from __future__ import annotations
 
 import json
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
+from movement_core._backend import load_native
+
 from .identity import (
-    VALID_EXTERNAL_TRACK_ID_POLICIES,
-    VALID_IDENTITY_STATES,
-    VISUAL_EVIDENCE_METHODS,
     ExternalTrackIdPolicy,
     IdentityRecord,
     IdentityState,
     ManualAnchor,
 )
 from .pose import (
-    VALID_POSE_ORIGINS,
     FrameObservation,
     Landmark,
     PoseOrigin,
+    normalize_pose_origin,
 )
 from .profiles import (
-    VALID_COORDINATE_SYSTEMS,
     CoordinateSystem,
     ProviderCapabilities,
 )
 
+_NATIVE = load_native()
+
 ENVELOPE_SCHEMA_VERSION: Literal["1.0"] = "1.0"
 SUPPORTED_SCHEMA_VERSIONS: frozenset[str] = frozenset({ENVELOPE_SCHEMA_VERSION})
-_VALID_ORIENTATIONS: frozenset[int] = frozenset({0, 90, 180, 270})
-
-_ENVELOPE_KEYS: frozenset[str] = frozenset(
-    {
-        "schema_version",
-        "session_id",
-        "timestamp_ms",
-        "source",
-        "coordinate_system",
-        "persons",
-        "unassigned_detections",
-        "calibration_ref",
-        "metadata",
-    }
-)
-_SOURCE_KEYS: frozenset[str] = frozenset(
-    {
-        "provider",
-        "model_version",
-        "landmark_schema",
-        "width",
-        "height",
-        "model_hash",
-        "orientation_degrees",
-        "mirrored",
-        "pixel_aspect_ratio",
-    }
-)
-_PERSON_KEYS: frozenset[str] = frozenset(
-    {
-        "track_id",
-        "detection_id",
-        "identity",
-        "pose_origin",
-        "landmarks",
-        "world_landmarks",
-    }
-)
-_IDENTITY_KEYS: frozenset[str] = frozenset(
-    {
-        "status",
-        "track_namespace",
-        "association_score",
-        "association_margin",
-        "method",
-        "occluded",
-        "gap_seconds",
-        "reset_reason",
-        "algorithm_version",
-        "visually_verified",
-    }
-)
-_LANDMARK_KEYS: frozenset[str] = frozenset(
-    {"x", "y", "z", "visibility", "presence", "origin"}
-)
-_SEQUENCE_KEYS: frozenset[str] = frozenset(
-    {
-        "schema_version",
-        "session_id",
-        "source",
-        "observations",
-        "tracking_policy",
-        "capabilities",
-        "anchors",
-    }
-)
-_CAPABILITY_KEYS: frozenset[str] = frozenset(
-    {
-        "provider",
-        "model_version",
-        "landmark_schema",
-        "supported_landmarks",
-        "coordinate_systems",
-        "supports_world_landmarks",
-        "supports_multi_person",
-    }
-)
-_ANCHOR_KEYS: frozenset[str] = frozenset(
-    {"timestamp_ms", "track_id", "label", "anchor_id", "source"}
-)
 
 
 class ContractValidationError(ValueError):
@@ -178,403 +102,102 @@ class ObservationSequence:
 
 
 def seconds_to_timestamp_ms(seconds: float) -> int:
-    """Convert non-negative finite seconds into integer milliseconds."""
-    sec = _require_finite_float(seconds, "timestamp_seconds", minimum=0.0)
-    return round(sec * 1000.0)
+    """Convert non-negative finite seconds into integer milliseconds via Rust."""
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+        raise ContractValidationError("timestamp_seconds must be a finite number")
+    try:
+        return int(_NATIVE.seconds_to_ms(float(seconds)))
+    except (ValueError, OverflowError) as exc:
+        raise ContractValidationError(str(exc)) from exc
 
 
 def timestamp_ms_to_seconds(timestamp_ms: int) -> float:
-    """Convert non-negative integer milliseconds into seconds."""
-    ms = _require_int(timestamp_ms, "timestamp_ms", minimum=0)
-    return ms / 1000.0
+    """Convert non-negative integer milliseconds into seconds via Rust."""
+    if isinstance(timestamp_ms, bool) or not isinstance(timestamp_ms, int):
+        raise ContractValidationError("timestamp_ms must be an integer")
+    try:
+        return float(_NATIVE.ms_to_seconds(timestamp_ms))
+    except (ValueError, OverflowError) as exc:
+        raise ContractValidationError(str(exc)) from exc
 
 
-def _require_non_empty_str(value: Any, field_name: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ContractValidationError(f"{field_name} must be a non-empty string")
-    return value
+_MAX_JSON_BRIDGE_DEPTH = 64
+_MAX_JSON_BRIDGE_NODES = 200_000
 
 
-def _require_optional_non_empty_str(value: Any, field_name: str) -> str | None:
-    if value is None:
-        return None
-    return _require_non_empty_str(value, field_name)
-
-
-def _require_bool(value: Any, field_name: str) -> bool:
-    if not isinstance(value, bool):
-        raise ContractValidationError(f"{field_name} must be a boolean")
-    return value
-
-
-def _require_int(value: Any, field_name: str, *, minimum: int | None = None) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise ContractValidationError(f"{field_name} must be an integer")
-    if minimum is not None and value < minimum:
-        raise ContractValidationError(f"{field_name} must be >= {minimum}")
-    return value
-
-
-def _require_finite_float(
+def _check_json_safe(
     value: Any,
-    field_name: str,
+    path: str,
     *,
-    minimum: float | None = None,
-    maximum: float | None = None,
-    strictly_positive: bool = False,
-) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ContractValidationError(f"{field_name} must be a finite number")
-    num = float(value)
-    if not math.isfinite(num):
-        raise ContractValidationError(f"{field_name} must be finite (got {value!r})")
-    if strictly_positive and num <= 0.0:
-        raise ContractValidationError(f"{field_name} must be > 0")
-    if minimum is not None and num < minimum:
-        raise ContractValidationError(f"{field_name} must be >= {minimum}")
-    if maximum is not None and num > maximum:
-        raise ContractValidationError(f"{field_name} must be <= {maximum}")
-    return num
-
-
-def _require_optional_finite_float(
-    value: Any,
-    field_name: str,
-    *,
-    minimum: float | None = None,
-    maximum: float | None = None,
-) -> float | None:
-    if value is None:
-        return None
-    return _require_finite_float(value, field_name, minimum=minimum, maximum=maximum)
-
-
-def _validate_metadata_value(value: Any, path: str) -> Any:
-    if value is None or isinstance(value, (bool, str)):
+    depth: int = 0,
+    seen: set[int] | None = None,
+    budget: list[int] | None = None,
+) -> Any:
+    """Verify Python-only types, nesting depth, cycles, and node budget before the JSON bridge."""
+    counter = budget if budget is not None else [0]
+    counter[0] += 1
+    if counter[0] > _MAX_JSON_BRIDGE_NODES:
+        raise ContractValidationError(
+            f"{path} exceeds maximum JSON node budget ({_MAX_JSON_BRIDGE_NODES})"
+        )
+    if depth > _MAX_JSON_BRIDGE_DEPTH:
+        raise ContractValidationError(
+            f"{path} exceeds maximum nesting depth ({_MAX_JSON_BRIDGE_DEPTH})"
+        )
+    if value is None or isinstance(value, (bool, str, int)):
         return value
     if isinstance(value, (bytes, bytearray, memoryview)):
         raise ContractValidationError(f"{path} must not contain raw binary bytes")
-    if isinstance(value, int):
-        return value
     if isinstance(value, float):
         if not math.isfinite(value):
             raise ContractValidationError(f"{path} must not contain non-finite float")
         return value
     if isinstance(value, (list, tuple)):
-        return [_validate_metadata_value(item, f"{path}[{i}]") for i, item in enumerate(value)]
+        active = seen if seen is not None else set()
+        obj_id = id(value)
+        if obj_id in active:
+            raise ContractValidationError(f"{path} contains a cyclic reference")
+        active.add(obj_id)
+        try:
+            return [
+                _check_json_safe(
+                    item, f"{path}[{i}]", depth=depth + 1, seen=active, budget=counter
+                )
+                for i, item in enumerate(value)
+            ]
+        finally:
+            active.discard(obj_id)
     if isinstance(value, Mapping):
-        out: dict[str, Any] = {}
-        for k, v in value.items():
-            if not isinstance(k, str):
-                raise ContractValidationError(f"{path} keys must be strings")
-            out[k] = _validate_metadata_value(v, f"{path}.{k}")
-        return out
+        active = seen if seen is not None else set()
+        obj_id = id(value)
+        if obj_id in active:
+            raise ContractValidationError(f"{path} contains a cyclic reference")
+        active.add(obj_id)
+        try:
+            out: dict[str, Any] = {}
+            for k, v in value.items():
+                if not isinstance(k, str):
+                    raise ContractValidationError(f"{path} keys must be strings")
+                out[k] = _check_json_safe(
+                    v, f"{path}.{k}", depth=depth + 1, seen=active, budget=counter
+                )
+            return out
+        finally:
+            active.discard(obj_id)
     raise ContractValidationError(f"{path} contains non-JSON value of type {type(value).__name__}")
 
 
-def _check_known_keys(
-    mapping: Mapping[str, Any],
-    allowed: frozenset[str],
-    context: str,
-    strict: bool,
-) -> None:
-    if not strict:
-        return
-    unknown = sorted(set(mapping.keys()) - allowed)
-    if unknown:
-        raise ContractValidationError(f"Unknown field(s) in {context}: {', '.join(unknown)}")
+def _dumps_checked(obj: Any, path: str) -> str:
+    safe = _check_json_safe(obj, path)
+    try:
+        return json.dumps(safe, allow_nan=False, separators=(",", ":"))
+    except (TypeError, ValueError) as exc:
+        raise ContractValidationError(f"Invalid {path} payload: {exc}") from exc
 
 
-def _require_mapping(value: Any, context: str) -> Mapping[str, Any]:
-    if not isinstance(value, Mapping):
-        raise ContractValidationError(f"{context} must be an object/mapping")
-    return value
-
-
-def _validate_landmark(lm: Landmark, path: str) -> Landmark:
+def _landmark_to_raw(lm: Landmark, path: str) -> dict[str, Any]:
     if not isinstance(lm, Landmark):
         raise ContractValidationError(f"{path} must be a Landmark")
-    x = _require_finite_float(lm.x, f"{path}.x")
-    y = _require_finite_float(lm.y, f"{path}.y")
-    z = _require_optional_finite_float(lm.z, f"{path}.z")
-    vis = _require_optional_finite_float(
-        lm.visibility, f"{path}.visibility", minimum=0.0, maximum=1.0
-    )
-    pres = _require_optional_finite_float(
-        lm.presence, f"{path}.presence", minimum=0.0, maximum=1.0
-    )
-    if lm.origin not in VALID_POSE_ORIGINS:
-        raise ContractValidationError(f"{path}.origin unsupported: {lm.origin!r}")
-    return Landmark(x=x, y=y, visibility=vis, presence=pres, z=z, origin=lm.origin)
-
-
-def _validate_landmark_map(
-    landmarks: Mapping[str, Landmark],
-    path: str,
-) -> dict[str, Landmark]:
-    if not isinstance(landmarks, Mapping):
-        raise ContractValidationError(f"{path} must be a mapping of landmark names to Landmark")
-    validated: dict[str, Landmark] = {}
-    for name, lm in landmarks.items():
-        key = _require_non_empty_str(name, f"{path} landmark name")
-        validated[key] = _validate_landmark(lm, f"{path}.{key}")
-    return validated
-
-
-def _validate_source(source: ObservationSource) -> ObservationSource:
-    if not isinstance(source, ObservationSource):
-        raise ContractValidationError("source must be an ObservationSource")
-    provider = _require_non_empty_str(source.provider, "source.provider")
-    model_version = _require_non_empty_str(source.model_version, "source.model_version")
-    landmark_schema = _require_non_empty_str(source.landmark_schema, "source.landmark_schema")
-    width = _require_int(source.width, "source.width", minimum=1)
-    height = _require_int(source.height, "source.height", minimum=1)
-    model_hash = _require_optional_non_empty_str(source.model_hash, "source.model_hash")
-    orientation = _require_int(source.orientation_degrees, "source.orientation_degrees")
-    if orientation not in _VALID_ORIENTATIONS:
-        raise ContractValidationError(
-            "source.orientation_degrees must be one of 0, 90, 180, 270"
-        )
-    mirrored = _require_bool(source.mirrored, "source.mirrored")
-    aspect = _require_finite_float(
-        source.pixel_aspect_ratio,
-        "source.pixel_aspect_ratio",
-        strictly_positive=True,
-    )
-    return ObservationSource(
-        provider=provider,
-        model_version=model_version,
-        landmark_schema=landmark_schema,
-        width=width,
-        height=height,
-        model_hash=model_hash,
-        orientation_degrees=orientation,
-        mirrored=mirrored,
-        pixel_aspect_ratio=aspect,
-    )
-
-
-def _validate_identity(identity: IdentityRecord, path: str) -> IdentityRecord:
-    if not isinstance(identity, IdentityRecord):
-        raise ContractValidationError(f"{path} must be an IdentityRecord")
-    if identity.status not in VALID_IDENTITY_STATES:
-        raise ContractValidationError(f"{path}.status unsupported: {identity.status!r}")
-    track_ns = _require_optional_non_empty_str(identity.track_namespace, f"{path}.track_namespace")
-    assoc_score = _require_optional_finite_float(
-        identity.association_score, f"{path}.association_score"
-    )
-    assoc_margin = _require_optional_finite_float(
-        identity.association_margin, f"{path}.association_margin"
-    )
-    method = _require_non_empty_str(identity.method, f"{path}.method")
-    occluded = _require_bool(identity.occluded, f"{path}.occluded")
-    gap_seconds = _require_optional_finite_float(
-        identity.gap_seconds, f"{path}.gap_seconds", minimum=0.0
-    )
-    reset_reason = _require_optional_non_empty_str(identity.reset_reason, f"{path}.reset_reason")
-    alg_version = _require_optional_non_empty_str(
-        identity.algorithm_version, f"{path}.algorithm_version"
-    )
-    visually_verified = _require_bool(identity.visually_verified, f"{path}.visually_verified")
-    if visually_verified:
-        if identity.status not in {"confirmed", "reacquired"}:
-            raise ContractValidationError(
-                f"{path}.visually_verified requires status 'confirmed' or 'reacquired'"
-            )
-        if occluded:
-            raise ContractValidationError(
-                f"{path}.visually_verified cannot be True when occluded is True"
-            )
-        if method not in VISUAL_EVIDENCE_METHODS:
-            raise ContractValidationError(
-                f"{path}.visually_verified requires an approved visual method (got {method!r})"
-            )
-        if alg_version is None or assoc_score is None:
-            raise ContractValidationError(
-                f"{path}.visually_verified requires non-null algorithm_version and association_score"
-            )
-    return IdentityRecord(
-        status=identity.status,
-        track_namespace=track_ns,
-        association_score=assoc_score,
-        association_margin=assoc_margin,
-        method=method,
-        occluded=occluded,
-        gap_seconds=gap_seconds,
-        reset_reason=reset_reason,
-        algorithm_version=alg_version,
-        visually_verified=visually_verified,
-    )
-
-
-def _validate_person(
-    person: PersonObservation,
-    path: str,
-    *,
-    allow_track_id: bool,
-) -> PersonObservation:
-    if not isinstance(person, PersonObservation):
-        raise ContractValidationError(f"{path} must be a PersonObservation")
-    track_id = _require_optional_non_empty_str(person.track_id, f"{path}.track_id")
-    if not allow_track_id and track_id is not None:
-        raise ContractValidationError(f"{path}.track_id must be None for unassigned_detections")
-    detection_id = _require_optional_non_empty_str(person.detection_id, f"{path}.detection_id")
-    identity = _validate_identity(person.identity, f"{path}.identity")
-    if track_id is not None and identity.track_namespace is None:
-        raise ContractValidationError(
-            f"{path}.identity.track_namespace is required when track_id is non-null"
-        )
-    if person.pose_origin not in VALID_POSE_ORIGINS:
-        raise ContractValidationError(f"{path}.pose_origin unsupported: {person.pose_origin!r}")
-    landmarks = _validate_landmark_map(person.landmarks, f"{path}.landmarks")
-    if identity.visually_verified:
-        if track_id is None:
-            raise ContractValidationError(
-                f"{path}.identity.visually_verified requires non-null track_id"
-            )
-        if person.pose_origin not in {"detected", "crop_detected"}:
-            raise ContractValidationError(
-                f"{path}.identity.visually_verified requires observed pose_origin "
-                "('detected' or 'crop_detected')"
-            )
-        if not landmarks or not any(
-            lm.origin in {"detected", "crop_detected"} for lm in landmarks.values()
-        ):
-            raise ContractValidationError(
-                f"{path}.identity.visually_verified requires at least one observed landmark"
-            )
-    world_landmarks = (
-        None
-        if person.world_landmarks is None
-        else _validate_landmark_map(person.world_landmarks, f"{path}.world_landmarks")
-    )
-    return PersonObservation(
-        landmarks=landmarks,
-        track_id=track_id,
-        detection_id=detection_id,
-        identity=identity,
-        pose_origin=person.pose_origin,
-        world_landmarks=world_landmarks,
-    )
-
-
-def validate_observation_envelope(env: ObservationEnvelope) -> ObservationEnvelope:
-    """Validate and return a normalized ``ObservationEnvelope``."""
-    if not isinstance(env, ObservationEnvelope):
-        raise ContractValidationError("Expected ObservationEnvelope instance")
-    if not isinstance(env.schema_version, str) or env.schema_version not in SUPPORTED_SCHEMA_VERSIONS:
-        raise ContractValidationError(f"Unsupported schema_version: {env.schema_version!r}")
-    session_id = _require_non_empty_str(env.session_id, "session_id")
-    timestamp_ms = _require_int(env.timestamp_ms, "timestamp_ms", minimum=0)
-    source = _validate_source(env.source)
-    if env.coordinate_system not in VALID_COORDINATE_SYSTEMS:
-        raise ContractValidationError(f"Unsupported coordinate_system: {env.coordinate_system!r}")
-    calibration_ref = _require_optional_non_empty_str(env.calibration_ref, "calibration_ref")
-    if not isinstance(env.metadata, Mapping):
-        raise ContractValidationError("metadata must be a mapping")
-    metadata = _validate_metadata_value(env.metadata, "metadata")
-
-    seen_track_ids: set[str] = set()
-    persons: list[PersonObservation] = []
-    for idx, person in enumerate(env.persons):
-        vp = _validate_person(person, f"persons[{idx}]", allow_track_id=True)
-        if vp.track_id is not None:
-            if vp.track_id in seen_track_ids:
-                raise ContractValidationError(f"Duplicate track_id in frame: {vp.track_id!r}")
-            seen_track_ids.add(vp.track_id)
-        persons.append(vp)
-
-    unassigned: list[PersonObservation] = []
-    for idx, det in enumerate(env.unassigned_detections):
-        unassigned.append(
-            _validate_person(det, f"unassigned_detections[{idx}]", allow_track_id=False)
-        )
-
-    return ObservationEnvelope(
-        session_id=session_id,
-        timestamp_ms=timestamp_ms,
-        source=source,
-        coordinate_system=env.coordinate_system,
-        persons=tuple(persons),
-        unassigned_detections=tuple(unassigned),
-        schema_version=env.schema_version,
-        calibration_ref=calibration_ref,
-        metadata=metadata,
-    )
-
-
-def _validate_anchor(anchor: ManualAnchor, idx: int) -> ManualAnchor:
-    if not isinstance(anchor, ManualAnchor):
-        raise ContractValidationError(f"anchors[{idx}] must be a ManualAnchor")
-    return ManualAnchor(
-        timestamp_ms=_require_int(anchor.timestamp_ms, f"anchors[{idx}].timestamp_ms", minimum=0),
-        track_id=_require_non_empty_str(anchor.track_id, f"anchors[{idx}].track_id"),
-        label=_require_non_empty_str(anchor.label, f"anchors[{idx}].label"),
-        anchor_id=_require_optional_non_empty_str(anchor.anchor_id, f"anchors[{idx}].anchor_id"),
-        source=_require_non_empty_str(anchor.source, f"anchors[{idx}].source"),
-    )
-
-
-def validate_observation_sequence(seq: ObservationSequence) -> ObservationSequence:
-    """Validate and return a normalized ``ObservationSequence``."""
-    if not isinstance(seq, ObservationSequence):
-        raise ContractValidationError("Expected ObservationSequence instance")
-    if not isinstance(seq.schema_version, str) or seq.schema_version not in SUPPORTED_SCHEMA_VERSIONS:
-        raise ContractValidationError(f"Unsupported schema_version: {seq.schema_version!r}")
-    session_id = _require_non_empty_str(seq.session_id, "session_id")
-    source = _validate_source(seq.source)
-    if seq.tracking_policy not in VALID_EXTERNAL_TRACK_ID_POLICIES:
-        raise ContractValidationError(f"Unsupported tracking_policy: {seq.tracking_policy!r}")
-    if seq.capabilities is not None and not isinstance(seq.capabilities, ProviderCapabilities):
-        raise ContractValidationError("capabilities must be ProviderCapabilities or None")
-
-    observations: list[ObservationEnvelope] = []
-    prev_ts: int | None = None
-    for idx, obs in enumerate(seq.observations):
-        vobs = validate_observation_envelope(obs)
-        if vobs.session_id != session_id:
-            raise ContractValidationError(
-                f"observations[{idx}].session_id ({vobs.session_id!r}) != {session_id!r}"
-            )
-        if prev_ts is not None and vobs.timestamp_ms < prev_ts:
-            raise ContractValidationError(
-                f"Non-monotonic timestamps in sequence at index {idx}: "
-                f"{vobs.timestamp_ms} < {prev_ts}"
-            )
-        prev_ts = vobs.timestamp_ms
-        observations.append(vobs)
-
-    anchors: list[ManualAnchor] = []
-    track_to_label: dict[tuple[int, str], str] = {}
-    label_to_track: dict[tuple[int, str], str] = {}
-    for idx, anchor in enumerate(seq.anchors):
-        va = _validate_anchor(anchor, idx)
-        tk_key = (va.timestamp_ms, va.track_id)
-        lb_key = (va.timestamp_ms, va.label)
-        if tk_key in track_to_label and track_to_label[tk_key] != va.label:
-            raise ContractValidationError(
-                f"Contradictory anchor for track_id={va.track_id!r} at {va.timestamp_ms}ms"
-            )
-        if lb_key in label_to_track and label_to_track[lb_key] != va.track_id:
-            raise ContractValidationError(
-                f"Contradictory anchor for label={va.label!r} at {va.timestamp_ms}ms"
-            )
-        track_to_label[tk_key] = va.label
-        label_to_track[lb_key] = va.track_id
-        anchors.append(va)
-
-    return ObservationSequence(
-        session_id=session_id,
-        source=source,
-        observations=tuple(observations),
-        schema_version=seq.schema_version,
-        tracking_policy=seq.tracking_policy,
-        capabilities=seq.capabilities,
-        anchors=tuple(anchors),
-    )
-
-
-def _landmark_to_dict(lm: Landmark) -> dict[str, Any]:
     return {
         "x": lm.x,
         "y": lm.y,
@@ -585,28 +208,20 @@ def _landmark_to_dict(lm: Landmark) -> dict[str, Any]:
     }
 
 
-def _landmark_from_dict(data: Any, path: str, *, strict: bool) -> Landmark:
-    obj = _require_mapping(data, path)
-    _check_known_keys(obj, _LANDMARK_KEYS, path, strict)
-    if "x" not in obj or "y" not in obj:
-        raise ContractValidationError(f"{path} must contain 'x' and 'y'")
-    origin_raw = obj.get("origin", "detected")
-    if not isinstance(origin_raw, str) or origin_raw not in VALID_POSE_ORIGINS:
-        raise ContractValidationError(f"{path}.origin unsupported: {origin_raw!r}")
-    return _validate_landmark(
-        Landmark(
-            x=obj["x"],
-            y=obj["y"],
-            z=obj.get("z"),
-            visibility=obj.get("visibility"),
-            presence=obj.get("presence"),
-            origin=cast(PoseOrigin, origin_raw),
-        ),
-        path,
-    )
+def _landmark_map_to_raw(landmarks: Mapping[str, Landmark], path: str) -> dict[str, Any]:
+    if not isinstance(landmarks, Mapping):
+        raise ContractValidationError(f"{path} must be a mapping of landmark names to Landmark")
+    out: dict[str, Any] = {}
+    for k, v in landmarks.items():
+        if not isinstance(k, str):
+            raise ContractValidationError(f"{path} landmark name must be a non-empty string")
+        out[k] = _landmark_to_raw(v, f"{path}.{k}")
+    return out
 
 
-def _source_to_dict(source: ObservationSource) -> dict[str, Any]:
+def _source_to_raw(source: ObservationSource) -> dict[str, Any]:
+    if not isinstance(source, ObservationSource):
+        raise ContractValidationError("source must be an ObservationSource")
     return {
         "provider": source.provider,
         "model_version": source.model_version,
@@ -620,28 +235,9 @@ def _source_to_dict(source: ObservationSource) -> dict[str, Any]:
     }
 
 
-def _source_from_dict(data: Any, *, strict: bool) -> ObservationSource:
-    obj = _require_mapping(data, "source")
-    _check_known_keys(obj, _SOURCE_KEYS, "source", strict)
-    for req in ("provider", "model_version", "landmark_schema", "width", "height"):
-        if req not in obj:
-            raise ContractValidationError(f"source.{req} is required")
-    return _validate_source(
-        ObservationSource(
-            provider=obj["provider"],
-            model_version=obj["model_version"],
-            landmark_schema=obj["landmark_schema"],
-            width=obj["width"],
-            height=obj["height"],
-            model_hash=obj.get("model_hash"),
-            orientation_degrees=obj.get("orientation_degrees", 0),
-            mirrored=obj.get("mirrored", False),
-            pixel_aspect_ratio=obj.get("pixel_aspect_ratio", 1.0),
-        )
-    )
-
-
-def _identity_to_dict(identity: IdentityRecord) -> dict[str, Any]:
+def _identity_to_raw(identity: IdentityRecord, path: str) -> dict[str, Any]:
+    if not isinstance(identity, IdentityRecord):
+        raise ContractValidationError(f"{path} must be an IdentityRecord")
     return {
         "status": identity.status,
         "track_namespace": identity.track_namespace,
@@ -656,168 +252,45 @@ def _identity_to_dict(identity: IdentityRecord) -> dict[str, Any]:
     }
 
 
-def _identity_from_dict(data: Any, path: str, *, strict: bool) -> IdentityRecord:
-    if data is None:
-        return IdentityRecord()
-    obj = _require_mapping(data, path)
-    _check_known_keys(obj, _IDENTITY_KEYS, path, strict)
-    status_raw = obj.get("status", "legacy_unknown")
-    if not isinstance(status_raw, str) or status_raw not in VALID_IDENTITY_STATES:
-        raise ContractValidationError(f"{path}.status unsupported: {status_raw!r}")
-    return _validate_identity(
-        IdentityRecord(
-            status=cast(IdentityState, status_raw),
-            track_namespace=obj.get("track_namespace"),
-            association_score=obj.get("association_score"),
-            association_margin=obj.get("association_margin"),
-            method=obj.get("method", "legacy_unverified"),
-            occluded=obj.get("occluded", False),
-            gap_seconds=obj.get("gap_seconds"),
-            reset_reason=obj.get("reset_reason"),
-            algorithm_version=obj.get("algorithm_version"),
-            visually_verified=obj.get("visually_verified", False),
-        ),
-        path,
-    )
-
-
-def _person_to_dict(person: PersonObservation) -> dict[str, Any]:
+def _person_to_raw(person: PersonObservation, path: str) -> dict[str, Any]:
+    if not isinstance(person, PersonObservation):
+        raise ContractValidationError(f"{path} must be a PersonObservation")
     return {
         "track_id": person.track_id,
         "detection_id": person.detection_id,
-        "identity": _identity_to_dict(person.identity),
+        "identity": _identity_to_raw(person.identity, f"{path}.identity"),
         "pose_origin": person.pose_origin,
-        "landmarks": {name: _landmark_to_dict(lm) for name, lm in person.landmarks.items()},
+        "landmarks": _landmark_map_to_raw(person.landmarks, f"{path}.landmarks"),
         "world_landmarks": (
             None
             if person.world_landmarks is None
-            else {name: _landmark_to_dict(lm) for name, lm in person.world_landmarks.items()}
+            else _landmark_map_to_raw(person.world_landmarks, f"{path}.world_landmarks")
         ),
     }
 
 
-def _person_from_dict(
-    data: Any, path: str, *, strict: bool, allow_track_id: bool
-) -> PersonObservation:
-    obj = _require_mapping(data, path)
-    _check_known_keys(obj, _PERSON_KEYS, path, strict)
-    if "landmarks" not in obj:
-        raise ContractValidationError(f"{path}.landmarks is required")
-    lm_map_raw = _require_mapping(obj["landmarks"], f"{path}.landmarks")
-    landmarks = {
-        _require_non_empty_str(name, f"{path}.landmarks name"): _landmark_from_dict(
-            lm_data, f"{path}.landmarks.{name}", strict=strict
-        )
-        for name, lm_data in lm_map_raw.items()
-    }
-    world_raw = obj.get("world_landmarks")
-    world_landmarks: dict[str, Landmark] | None = None
-    if world_raw is not None:
-        w_map = _require_mapping(world_raw, f"{path}.world_landmarks")
-        world_landmarks = {
-            _require_non_empty_str(name, f"{path}.world_landmarks name"): _landmark_from_dict(
-                lm_data, f"{path}.world_landmarks.{name}", strict=strict
-            )
-            for name, lm_data in w_map.items()
-        }
-    pose_origin_raw = obj.get("pose_origin", "detected")
-    if not isinstance(pose_origin_raw, str) or pose_origin_raw not in VALID_POSE_ORIGINS:
-        raise ContractValidationError(f"{path}.pose_origin unsupported: {pose_origin_raw!r}")
-    return _validate_person(
-        PersonObservation(
-            landmarks=landmarks,
-            track_id=obj.get("track_id"),
-            detection_id=obj.get("detection_id"),
-            identity=_identity_from_dict(obj.get("identity"), f"{path}.identity", strict=strict),
-            pose_origin=cast(PoseOrigin, pose_origin_raw),
-            world_landmarks=world_landmarks,
-        ),
-        path,
-        allow_track_id=allow_track_id,
-    )
-
-
-def observation_to_dict(env: ObservationEnvelope) -> dict[str, Any]:
-    """Serialize a validated ``ObservationEnvelope`` to a JSON-compatible dictionary."""
-    valid = validate_observation_envelope(env)
+def _envelope_to_raw(env: ObservationEnvelope) -> dict[str, Any]:
+    if not isinstance(env, ObservationEnvelope):
+        raise ContractValidationError("Expected ObservationEnvelope instance")
+    if not isinstance(env.metadata, Mapping):
+        raise ContractValidationError("metadata must be a mapping")
     return {
-        "schema_version": valid.schema_version,
-        "session_id": valid.session_id,
-        "timestamp_ms": valid.timestamp_ms,
-        "source": _source_to_dict(valid.source),
-        "coordinate_system": valid.coordinate_system,
-        "persons": [_person_to_dict(p) for p in valid.persons],
-        "unassigned_detections": [_person_to_dict(d) for d in valid.unassigned_detections],
-        "calibration_ref": valid.calibration_ref,
-        "metadata": _validate_metadata_value(valid.metadata, "metadata"),
+        "schema_version": env.schema_version,
+        "session_id": env.session_id,
+        "timestamp_ms": env.timestamp_ms,
+        "source": _source_to_raw(env.source),
+        "coordinate_system": env.coordinate_system,
+        "persons": [_person_to_raw(p, f"persons[{i}]") for i, p in enumerate(env.persons)],
+        "unassigned_detections": [
+            _person_to_raw(d, f"unassigned_detections[{i}]")
+            for i, d in enumerate(env.unassigned_detections)
+        ],
+        "calibration_ref": env.calibration_ref,
+        "metadata": dict(env.metadata),
     }
 
 
-def _reject_json_constant(token: str) -> Any:
-    raise ContractValidationError(f"Non-standard JSON numeric constant {token!r} is forbidden")
-
-
-def observation_from_dict(data: Mapping[str, Any], *, strict: bool = True) -> ObservationEnvelope:
-    """Validate and deserialize a dictionary into an ``ObservationEnvelope``."""
-    obj = _require_mapping(data, "observation")
-    _check_known_keys(obj, _ENVELOPE_KEYS, "observation", strict)
-    for req in ("schema_version", "session_id", "timestamp_ms", "source"):
-        if req not in obj:
-            raise ContractValidationError(f"observation.{req} is required")
-    schema_version = _require_non_empty_str(obj["schema_version"], "observation.schema_version")
-    coord_raw = obj.get("coordinate_system", "image_normalized")
-    if not isinstance(coord_raw, str) or coord_raw not in VALID_COORDINATE_SYSTEMS:
-        raise ContractValidationError(f"Unsupported coordinate_system: {coord_raw!r}")
-    persons_raw = obj.get("persons", [])
-    if not isinstance(persons_raw, list):
-        raise ContractValidationError("observation.persons must be a list")
-    unassigned_raw = obj.get("unassigned_detections", [])
-    if not isinstance(unassigned_raw, list):
-        raise ContractValidationError("observation.unassigned_detections must be a list")
-    metadata_raw = obj.get("metadata", {})
-    if not isinstance(metadata_raw, Mapping):
-        raise ContractValidationError("observation.metadata must be an object/mapping")
-
-    return validate_observation_envelope(
-        ObservationEnvelope(
-            schema_version=schema_version,
-            session_id=obj["session_id"],
-            timestamp_ms=obj["timestamp_ms"],
-            source=_source_from_dict(obj["source"], strict=strict),
-            coordinate_system=cast(CoordinateSystem, coord_raw),
-            persons=tuple(
-                _person_from_dict(p, f"persons[{i}]", strict=strict, allow_track_id=True)
-                for i, p in enumerate(persons_raw)
-            ),
-            unassigned_detections=tuple(
-                _person_from_dict(
-                    d, f"unassigned_detections[{i}]", strict=strict, allow_track_id=False
-                )
-                for i, d in enumerate(unassigned_raw)
-            ),
-            calibration_ref=obj.get("calibration_ref"),
-            metadata=dict(metadata_raw),
-        )
-    )
-
-
-def observation_to_json(env: ObservationEnvelope) -> str:
-    """Serialize an ``ObservationEnvelope`` to strict finite JSON (NaN/Inf forbidden)."""
-    return json.dumps(observation_to_dict(env), allow_nan=False, separators=(",", ":"))
-
-
-def observation_from_json(payload: str, *, strict: bool = True) -> ObservationEnvelope:
-    """Parse and validate an ``ObservationEnvelope`` JSON string."""
-    if not isinstance(payload, str):
-        raise ContractValidationError("JSON payload must be a string")
-    try:
-        parsed = json.loads(payload, parse_constant=_reject_json_constant)
-    except json.JSONDecodeError as exc:
-        raise ContractValidationError(f"Invalid observation JSON: {exc}") from exc
-    return observation_from_dict(parsed, strict=strict)
-
-
-def _capabilities_to_dict(cap: ProviderCapabilities) -> dict[str, Any]:
+def _capabilities_to_raw(cap: ProviderCapabilities) -> dict[str, Any]:
     return {
         "provider": cap.provider,
         "model_version": cap.model_version,
@@ -829,33 +302,9 @@ def _capabilities_to_dict(cap: ProviderCapabilities) -> dict[str, Any]:
     }
 
 
-def _capabilities_from_dict(data: Any, *, strict: bool) -> ProviderCapabilities:
-    obj = _require_mapping(data, "capabilities")
-    _check_known_keys(obj, _CAPABILITY_KEYS, "capabilities", strict)
-    for req in ("provider", "model_version", "landmark_schema", "supported_landmarks"):
-        if req not in obj:
-            raise ContractValidationError(f"capabilities.{req} is required")
-    lm_list = obj["supported_landmarks"]
-    if not isinstance(lm_list, list):
-        raise ContractValidationError("capabilities.supported_landmarks must be a list")
-    coords_raw = obj.get("coordinate_systems", ["image_normalized"])
-    if not isinstance(coords_raw, list):
-        raise ContractValidationError("capabilities.coordinate_systems must be a list")
-    try:
-        return ProviderCapabilities(
-            provider=obj["provider"],
-            model_version=obj["model_version"],
-            landmark_schema=obj["landmark_schema"],
-            supported_landmarks=tuple(lm_list),
-            coordinate_systems=tuple(cast(CoordinateSystem, c) for c in coords_raw),
-            supports_world_landmarks=obj.get("supports_world_landmarks", False),
-            supports_multi_person=obj.get("supports_multi_person", True),
-        )
-    except ValueError as exc:
-        raise ContractValidationError(str(exc)) from exc
-
-
-def _anchor_to_dict(anchor: ManualAnchor) -> dict[str, Any]:
+def _anchor_to_raw(anchor: ManualAnchor, idx: int) -> dict[str, Any]:
+    if not isinstance(anchor, ManualAnchor):
+        raise ContractValidationError(f"anchors[{idx}] must be a ManualAnchor")
     return {
         "timestamp_ms": anchor.timestamp_ms,
         "track_id": anchor.track_id,
@@ -865,91 +314,238 @@ def _anchor_to_dict(anchor: ManualAnchor) -> dict[str, Any]:
     }
 
 
-def _anchor_from_dict(data: Any, idx: int, *, strict: bool) -> ManualAnchor:
-    path = f"anchors[{idx}]"
-    obj = _require_mapping(data, path)
-    _check_known_keys(obj, _ANCHOR_KEYS, path, strict)
-    for req in ("timestamp_ms", "track_id", "label"):
-        if req not in obj:
-            raise ContractValidationError(f"{path}.{req} is required")
-    return _validate_anchor(
-        ManualAnchor(
-            timestamp_ms=obj["timestamp_ms"],
-            track_id=obj["track_id"],
-            label=obj["label"],
-            anchor_id=obj.get("anchor_id"),
-            source=obj.get("source", "user"),
+def _sequence_to_raw(seq: ObservationSequence) -> dict[str, Any]:
+    if not isinstance(seq, ObservationSequence):
+        raise ContractValidationError("Expected ObservationSequence instance")
+    if seq.capabilities is not None and not isinstance(seq.capabilities, ProviderCapabilities):
+        raise ContractValidationError("capabilities must be ProviderCapabilities or None")
+    return {
+        "schema_version": seq.schema_version,
+        "session_id": seq.session_id,
+        "source": _source_to_raw(seq.source),
+        "observations": [_envelope_to_raw(obs) for obs in seq.observations],
+        "tracking_policy": seq.tracking_policy,
+        "capabilities": (
+            None if seq.capabilities is None else _capabilities_to_raw(seq.capabilities)
         ),
-        idx,
+        "anchors": [_anchor_to_raw(a, i) for i, a in enumerate(seq.anchors)],
+    }
+
+
+def _landmark_from_validated(data: dict[str, Any]) -> Landmark:
+    return Landmark(
+        x=float(data["x"]),
+        y=float(data["y"]),
+        z=None if data.get("z") is None else float(data["z"]),
+        visibility=None if data.get("visibility") is None else float(data["visibility"]),
+        presence=None if data.get("presence") is None else float(data["presence"]),
+        origin=cast(PoseOrigin, data["origin"]),
     )
+
+
+def _source_from_validated(data: dict[str, Any]) -> ObservationSource:
+    return ObservationSource(
+        provider=str(data["provider"]),
+        model_version=str(data["model_version"]),
+        landmark_schema=str(data["landmark_schema"]),
+        width=int(data["width"]),
+        height=int(data["height"]),
+        model_hash=data.get("model_hash"),
+        orientation_degrees=int(data["orientation_degrees"]),
+        mirrored=bool(data["mirrored"]),
+        pixel_aspect_ratio=float(data["pixel_aspect_ratio"]),
+    )
+
+
+def _identity_from_validated(data: dict[str, Any]) -> IdentityRecord:
+    return IdentityRecord(
+        status=cast(IdentityState, data["status"]),
+        track_namespace=data.get("track_namespace"),
+        association_score=(
+            None if data.get("association_score") is None else float(data["association_score"])
+        ),
+        association_margin=(
+            None if data.get("association_margin") is None else float(data["association_margin"])
+        ),
+        method=str(data["method"]),
+        occluded=bool(data["occluded"]),
+        gap_seconds=None if data.get("gap_seconds") is None else float(data["gap_seconds"]),
+        reset_reason=data.get("reset_reason"),
+        algorithm_version=data.get("algorithm_version"),
+        visually_verified=bool(data["visually_verified"]),
+    )
+
+
+def _person_from_validated(data: dict[str, Any]) -> PersonObservation:
+    world_raw = data.get("world_landmarks")
+    return PersonObservation(
+        landmarks={k: _landmark_from_validated(v) for k, v in data["landmarks"].items()},
+        track_id=data.get("track_id"),
+        detection_id=data.get("detection_id"),
+        identity=_identity_from_validated(data["identity"]),
+        pose_origin=cast(PoseOrigin, data["pose_origin"]),
+        world_landmarks=(
+            None
+            if world_raw is None
+            else {k: _landmark_from_validated(v) for k, v in world_raw.items()}
+        ),
+    )
+
+
+def _envelope_from_validated(data: dict[str, Any]) -> ObservationEnvelope:
+    return ObservationEnvelope(
+        schema_version=str(data["schema_version"]),
+        session_id=str(data["session_id"]),
+        timestamp_ms=int(data["timestamp_ms"]),
+        source=_source_from_validated(data["source"]),
+        coordinate_system=cast(CoordinateSystem, data["coordinate_system"]),
+        persons=tuple(_person_from_validated(p) for p in data["persons"]),
+        unassigned_detections=tuple(
+            _person_from_validated(d) for d in data["unassigned_detections"]
+        ),
+        calibration_ref=data.get("calibration_ref"),
+        metadata=dict(data["metadata"]),
+    )
+
+
+def _sequence_from_validated(data: dict[str, Any]) -> ObservationSequence:
+    cap_raw = data.get("capabilities")
+    cap = (
+        None
+        if cap_raw is None
+        else ProviderCapabilities(
+            provider=str(cap_raw["provider"]),
+            model_version=str(cap_raw["model_version"]),
+            landmark_schema=str(cap_raw["landmark_schema"]),
+            supported_landmarks=tuple(cap_raw["supported_landmarks"]),
+            coordinate_systems=tuple(
+                cast(CoordinateSystem, c) for c in cap_raw["coordinate_systems"]
+            ),
+            supports_world_landmarks=bool(cap_raw["supports_world_landmarks"]),
+            supports_multi_person=bool(cap_raw["supports_multi_person"]),
+        )
+    )
+    anchors = tuple(
+        ManualAnchor(
+            timestamp_ms=int(a["timestamp_ms"]),
+            track_id=str(a["track_id"]),
+            label=str(a["label"]),
+            anchor_id=a.get("anchor_id"),
+            source=str(a["source"]),
+        )
+        for a in data["anchors"]
+    )
+    return ObservationSequence(
+        schema_version=str(data["schema_version"]),
+        session_id=str(data["session_id"]),
+        source=_source_from_validated(data["source"]),
+        observations=tuple(_envelope_from_validated(obs) for obs in data["observations"]),
+        tracking_policy=cast(ExternalTrackIdPolicy, data["tracking_policy"]),
+        capabilities=cap,
+        anchors=anchors,
+    )
+
+
+def _validate_envelope_json_native(raw_json: str, *, strict: bool) -> str:
+    try:
+        return str(_NATIVE.validate_observation_json(raw_json, strict))
+    except ValueError as exc:
+        raise ContractValidationError(str(exc)) from exc
+
+
+def _validate_sequence_json_native(raw_json: str, *, strict: bool) -> str:
+    try:
+        return str(_NATIVE.validate_sequence_json(raw_json, strict))
+    except ValueError as exc:
+        raise ContractValidationError(str(exc)) from exc
+
+
+def validate_observation_envelope(env: ObservationEnvelope) -> ObservationEnvelope:
+    """Validate and return a normalized ``ObservationEnvelope`` via Rust."""
+    raw_json = _dumps_checked(_envelope_to_raw(env), "observation")
+    canonical = _validate_envelope_json_native(raw_json, strict=True)
+    return _envelope_from_validated(json.loads(canonical))
+
+
+def validate_observation_sequence(seq: ObservationSequence) -> ObservationSequence:
+    """Validate and return a normalized ``ObservationSequence`` via Rust."""
+    raw_json = _dumps_checked(_sequence_to_raw(seq), "sequence")
+    canonical = _validate_sequence_json_native(raw_json, strict=True)
+    return _sequence_from_validated(json.loads(canonical))
+
+
+def observation_to_dict(env: ObservationEnvelope) -> dict[str, Any]:
+    """Serialize a validated ``ObservationEnvelope`` to a JSON-compatible dictionary."""
+    raw_json = _dumps_checked(_envelope_to_raw(env), "observation")
+    canonical = _validate_envelope_json_native(raw_json, strict=True)
+    return cast(dict[str, Any], json.loads(canonical))
+
+
+def observation_from_dict(data: Mapping[str, Any], *, strict: bool = True) -> ObservationEnvelope:
+    """Validate and deserialize a dictionary into an ``ObservationEnvelope`` via Rust."""
+    if not isinstance(data, Mapping):
+        raise ContractValidationError("observation must be an object/mapping")
+    raw_json = _dumps_checked(data, "observation")
+    canonical = _validate_envelope_json_native(raw_json, strict=strict)
+    return _envelope_from_validated(json.loads(canonical))
+
+
+def observation_to_json(env: ObservationEnvelope) -> str:
+    """Serialize an ``ObservationEnvelope`` to strict finite JSON via Rust."""
+    raw_json = _dumps_checked(_envelope_to_raw(env), "observation")
+    return _validate_envelope_json_native(raw_json, strict=True)
+
+
+def observation_from_json(payload: str, *, strict: bool = True) -> ObservationEnvelope:
+    """Parse and validate an ``ObservationEnvelope`` JSON string via Rust."""
+    if not isinstance(payload, str):
+        raise ContractValidationError("JSON payload must be a string")
+    canonical = _validate_envelope_json_native(payload, strict=strict)
+    return _envelope_from_validated(json.loads(canonical))
 
 
 def sequence_to_dict(seq: ObservationSequence) -> dict[str, Any]:
     """Serialize a validated ``ObservationSequence`` to a JSON-compatible dictionary."""
-    valid = validate_observation_sequence(seq)
-    return {
-        "schema_version": valid.schema_version,
-        "session_id": valid.session_id,
-        "source": _source_to_dict(valid.source),
-        "observations": [observation_to_dict(obs) for obs in valid.observations],
-        "tracking_policy": valid.tracking_policy,
-        "capabilities": (
-            None if valid.capabilities is None else _capabilities_to_dict(valid.capabilities)
-        ),
-        "anchors": [_anchor_to_dict(a) for a in valid.anchors],
-    }
+    raw_json = _dumps_checked(_sequence_to_raw(seq), "sequence")
+    canonical = _validate_sequence_json_native(raw_json, strict=True)
+    return cast(dict[str, Any], json.loads(canonical))
 
 
 def sequence_from_dict(data: Mapping[str, Any], *, strict: bool = True) -> ObservationSequence:
-    """Validate and deserialize a dictionary into an ``ObservationSequence``."""
-    obj = _require_mapping(data, "sequence")
-    _check_known_keys(obj, _SEQUENCE_KEYS, "sequence", strict)
-    for req in ("schema_version", "session_id", "source", "observations"):
-        if req not in obj:
-            raise ContractValidationError(f"sequence.{req} is required")
-    schema_version = _require_non_empty_str(obj["schema_version"], "sequence.schema_version")
-    obs_raw = obj["observations"]
-    if not isinstance(obs_raw, list):
-        raise ContractValidationError("sequence.observations must be a list")
-    policy_raw = obj.get("tracking_policy", "validate_and_preserve")
-    if not isinstance(policy_raw, str) or policy_raw not in VALID_EXTERNAL_TRACK_ID_POLICIES:
-        raise ContractValidationError(f"Unsupported tracking_policy: {policy_raw!r}")
-    cap_raw = obj.get("capabilities")
-    anchors_raw = obj.get("anchors", [])
-    if not isinstance(anchors_raw, list):
-        raise ContractValidationError("sequence.anchors must be a list")
-
-    return validate_observation_sequence(
-        ObservationSequence(
-            schema_version=schema_version,
-            session_id=obj["session_id"],
-            source=_source_from_dict(obj["source"], strict=strict),
-            observations=tuple(observation_from_dict(item, strict=strict) for item in obs_raw),
-            tracking_policy=cast(ExternalTrackIdPolicy, policy_raw),
-            capabilities=(
-                None if cap_raw is None else _capabilities_from_dict(cap_raw, strict=strict)
-            ),
-            anchors=tuple(
-                _anchor_from_dict(a, i, strict=strict) for i, a in enumerate(anchors_raw)
-            ),
-        )
-    )
+    """Validate and deserialize a dictionary into an ``ObservationSequence`` via Rust."""
+    if not isinstance(data, Mapping):
+        raise ContractValidationError("sequence must be an object/mapping")
+    raw_json = _dumps_checked(data, "sequence")
+    canonical = _validate_sequence_json_native(raw_json, strict=strict)
+    return _sequence_from_validated(json.loads(canonical))
 
 
 def sequence_to_json(seq: ObservationSequence) -> str:
-    """Serialize an ``ObservationSequence`` to strict finite JSON (NaN/Inf forbidden)."""
-    return json.dumps(sequence_to_dict(seq), allow_nan=False, separators=(",", ":"))
+    """Serialize an ``ObservationSequence`` to strict finite JSON via Rust."""
+    raw_json = _dumps_checked(_sequence_to_raw(seq), "sequence")
+    return _validate_sequence_json_native(raw_json, strict=True)
 
 
 def sequence_from_json(payload: str, *, strict: bool = True) -> ObservationSequence:
-    """Parse and validate an ``ObservationSequence`` JSON string."""
+    """Parse and validate an ``ObservationSequence`` JSON string via Rust."""
     if not isinstance(payload, str):
         raise ContractValidationError("JSON payload must be a string")
-    try:
-        parsed = json.loads(payload, parse_constant=_reject_json_constant)
-    except json.JSONDecodeError as exc:
-        raise ContractValidationError(f"Invalid sequence JSON: {exc}") from exc
-    return sequence_from_dict(parsed, strict=strict)
+    canonical = _validate_sequence_json_native(payload, strict=strict)
+    return _sequence_from_validated(json.loads(canonical))
+
+
+def _frame_to_raw(obs: FrameObservation) -> dict[str, Any]:
+    return {
+        "timestamp": obs.timestamp,
+        "width": obs.width,
+        "height": obs.height,
+        "poses": [_landmark_map_to_raw(pose, f"poses[{i}]") for i, pose in enumerate(obs.poses)],
+        "world_poses": [
+            _landmark_map_to_raw(wp, f"world_poses[{i}]") if wp else {}
+            for i, wp in enumerate(obs.world_poses)
+        ],
+        "pose_origins": [normalize_pose_origin(o) for o in obs.pose_origins],
+    }
 
 
 def frame_observation_to_envelope(
@@ -963,135 +559,53 @@ def frame_observation_to_envelope(
     coordinate_system: CoordinateSystem = "image_normalized",
     calibration_ref: str | None = None,
 ) -> ObservationEnvelope:
-    """Adapt a legacy ``FrameObservation`` into a validated ``ObservationEnvelope``.
-
-    Legacy inputs carry no persistent visual identity verification, so every person is
-    emitted with ``track_id=None``, ``status="legacy_unknown"``, and
-    ``visually_verified=False``.
-    """
+    """Adapt a legacy ``FrameObservation`` into a validated ``ObservationEnvelope`` via Rust."""
     if not isinstance(obs, FrameObservation):
         raise ContractValidationError("Expected FrameObservation instance")
-    if coordinate_system != "image_normalized":
-        raise ContractValidationError(
-            "frame_observation_to_envelope only supports coordinate_system='image_normalized'"
-        )
-    persons: list[PersonObservation] = []
-    inferred_indices: list[int] = []
-    for idx, pose in enumerate(obs.poses):
-        if idx >= len(obs.pose_origins):
-            inferred_indices.append(idx)
-        world = (
-            dict(obs.world_poses[idx])
-            if idx < len(obs.world_poses) and obs.world_poses[idx]
-            else None
-        )
-        persons.append(
-            PersonObservation(
-                landmarks=dict(pose),
-                track_id=None,
-                detection_id=f"det-{idx}",
-                identity=IdentityRecord(
-                    status="legacy_unknown",
-                    track_namespace=None,
-                    method="legacy_unverified",
-                    visually_verified=False,
-                ),
-                pose_origin=obs.pose_origin_at(idx),
-                world_landmarks=world,
+    if isinstance(obs.timestamp, bool) or not isinstance(obs.timestamp, (int, float)):
+        raise ContractValidationError("timestamp_seconds must be a finite number")
+    if isinstance(obs.width, bool) or not isinstance(obs.width, int):
+        raise ContractValidationError("source.width must be an integer")
+    if isinstance(obs.height, bool) or not isinstance(obs.height, int):
+        raise ContractValidationError("source.height must be an integer")
+    raw_json = _dumps_checked(_frame_to_raw(obs), "frame_observation")
+    try:
+        canonical = str(
+            _NATIVE.frame_json_to_envelope_json(
+                raw_json,
+                session_id,
+                provider,
+                model_version,
+                landmark_schema,
+                model_hash,
+                coordinate_system,
+                calibration_ref,
             )
         )
-    metadata: dict[str, Any] = (
-        {"inferred_pose_origin_indices": inferred_indices} if inferred_indices else {}
-    )
-    return validate_observation_envelope(
-        ObservationEnvelope(
-            schema_version=ENVELOPE_SCHEMA_VERSION,
-            session_id=session_id,
-            timestamp_ms=seconds_to_timestamp_ms(obs.timestamp),
-            source=ObservationSource(
-                provider=provider,
-                model_version=model_version,
-                landmark_schema=landmark_schema,
-                width=obs.width,
-                height=obs.height,
-                model_hash=model_hash,
-            ),
-            coordinate_system=coordinate_system,
-            persons=tuple(persons),
-            calibration_ref=calibration_ref,
-            metadata=metadata,
-        )
-    )
+    except ValueError as exc:
+        raise ContractValidationError(str(exc)) from exc
+    return _envelope_from_validated(json.loads(canonical))
 
 
 def envelope_to_frame_observation(env: ObservationEnvelope) -> FrameObservation:
-    """Convert a validated image-space ``ObservationEnvelope`` into ``FrameObservation``.
-
-    Legacy ``FrameObservation`` assumes upright (``orientation_degrees=0``),
-    unmirrored (``mirrored=False``), normalized ``[0, 1]`` image coordinates:
-    - ``image_normalized`` is passed through after verifying upright unmirrored orientation.
-    - ``image_pixels`` (requiring square pixels ``pixel_aspect_ratio=1.0``) is normalized by
-      dividing ``x`` by ``source.width`` and ``y`` by ``source.height``.
-    - ``world_person_local`` and transformed image spaces are rejected explicitly.
-    """
-    valid = validate_observation_envelope(env)
-    if valid.coordinate_system == "world_person_local":
-        raise ContractValidationError(
-            "coordinate_system 'world_person_local' cannot be converted to FrameObservation"
-        )
-    if valid.source.orientation_degrees != 0 or valid.source.mirrored:
-        raise ContractValidationError(
-            "Legacy FrameObservation requires orientation_degrees=0 and mirrored=False"
-        )
-    if not math.isclose(valid.source.pixel_aspect_ratio, 1.0, rel_tol=0.0, abs_tol=1e-9):
-        raise ContractValidationError(
-            "Legacy FrameObservation conversion requires pixel_aspect_ratio == 1.0"
-        )
-    if valid.coordinate_system == "image_pixels":
-        w = float(valid.source.width)
-        h = float(valid.source.height)
-        poses = [
-            {name: replace(lm, x=lm.x / w, y=lm.y / h) for name, lm in p.landmarks.items()}
-            for p in valid.persons
-        ]
-    else:
-        poses = [dict(p.landmarks) for p in valid.persons]
-    raw_inferred = valid.metadata.get("inferred_pose_origin_indices")
-    inferred_indices = (
-        [
-            item
-            for item in raw_inferred
-            if isinstance(item, int) and not isinstance(item, bool) and 0 <= item < len(valid.persons)
-        ]
-        if isinstance(raw_inferred, Sequence) and not isinstance(raw_inferred, str | bytes)
-        else []
-    )
-    if inferred_indices:
-        inferred_set = set(inferred_indices)
-        first_inferred = min(inferred_set)
-        if inferred_set != set(range(first_inferred, len(valid.persons))):
-            raise ContractValidationError(
-                "Cannot convert sparse inferred_pose_origin_indices to FrameObservation "
-                "without dropping authoritative pose_origin"
-            )
-        pose_origins: list[PoseOrigin] = [
-            valid.persons[i].pose_origin for i in range(first_inferred)
-        ]
-    else:
-        pose_origins = [p.pose_origin for p in valid.persons]
-    has_world = any(p.world_landmarks is not None for p in valid.persons)
-    world_poses = (
-        [dict(p.world_landmarks) if p.world_landmarks is not None else {} for p in valid.persons]
-        if has_world
-        else []
-    )
+    """Convert a validated image-space ``ObservationEnvelope`` into ``FrameObservation`` via Rust."""
+    raw_json = _dumps_checked(_envelope_to_raw(env), "observation")
+    try:
+        frame_json = str(_NATIVE.envelope_json_to_frame_json(raw_json))
+    except ValueError as exc:
+        raise ContractValidationError(str(exc)) from exc
+    data = json.loads(frame_json)
     return FrameObservation(
-        timestamp=valid.timestamp_seconds,
-        width=valid.source.width,
-        height=valid.source.height,
-        poses=poses,
-        world_poses=world_poses,
-        pose_origins=pose_origins,
+        timestamp=float(data["timestamp"]),
+        width=int(data["width"]),
+        height=int(data["height"]),
+        poses=[
+            {k: _landmark_from_validated(v) for k, v in pose.items()} for pose in data["poses"]
+        ],
+        world_poses=[
+            {k: _landmark_from_validated(v) for k, v in wp.items()} for wp in data["world_poses"]
+        ],
+        pose_origins=[cast(PoseOrigin, o) for o in data["pose_origins"]],
     )
 
 

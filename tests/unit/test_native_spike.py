@@ -54,7 +54,7 @@ def test_native_landmark_and_geometry_smoke_match_facade() -> None:
         np.int64(2**53 + 1),
         np.uint64(2**63 + 1),
     ):
-        actual = wrapped(int_angle)  # type: ignore[arg-type]
+        actual = wrapped(int_angle)
         expected = (int(int_angle) + 180) % 360 - 180
         assert actual == expected
         assert isinstance(actual, int)
