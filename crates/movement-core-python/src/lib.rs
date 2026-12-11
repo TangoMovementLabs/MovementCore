@@ -1,4 +1,4 @@
-//! PyO3 native extension (`movement_core._native`) for MovementCore (`MC-RUST-001` Stage R2).
+//! PyO3 native extension (`movement_core._native`) for MovementCore (`MC-RUST-001` Stage R3).
 
 use std::collections::BTreeMap;
 
@@ -8,10 +8,10 @@ use movement_core::{
     TrackCandidate, TrackingConfig, VERSION, are_near_duplicate_candidates, calculate,
     canonical_xy, envelope_to_frame_observation, extract_pose_candidate,
     filter_and_deduplicate_candidates, filter_and_deduplicate_poses, frame_observation_to_envelope,
-    infer_pose_origin, normalize_pose_origin, parse_observation_json, parse_sequence_json, pixel,
-    reliable, seconds_to_timestamp_ms, serialize_observation_json, serialize_sequence_json,
-    tag_pose_origin, timestamp_ms_to_seconds, torso_axis_alignment, validate_anchors, wrapped,
-    wrapped_i64,
+    infer_pose_origin, normalize_pose_origin, parse_observation_json, parse_sequence_json,
+    parse_tracking_frame_observation_json, parse_tracking_landmark_map_json, pixel, reliable,
+    seconds_to_timestamp_ms, serialize_observation_json, serialize_sequence_json, tag_pose_origin,
+    timestamp_ms_to_seconds, torso_axis_alignment, validate_anchors, wrapped, wrapped_i64,
 };
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyValueError;
@@ -354,11 +354,12 @@ fn validate_tracking_config_json(payload: &str) -> PyResult<String> {
 /// Validate and canonically sort a `Vec<TrackAnchor>` JSON payload in Rust.
 #[pyfunction]
 #[pyo3(signature = (payload, max_history_frames=Some(4096)))]
-fn validate_anchors_json(payload: &str, max_history_frames: Option<usize>) -> PyResult<String> {
+fn validate_anchors_json(payload: &str, max_history_frames: Option<i64>) -> PyResult<String> {
     check_json_size(payload, "TrackAnchor list")?;
     let anchors: Vec<TrackAnchor> = serde_json::from_str(payload)
         .map_err(|e| PyValueError::new_err(format!("Invalid TrackAnchor JSON: {e}")))?;
-    let validated = validate_anchors(&anchors, max_history_frames).map_err(core_err_to_py)?;
+    let effective_cap = max_history_frames.map(|m| m.max(64) as usize);
+    let validated = validate_anchors(&anchors, effective_cap).map_err(core_err_to_py)?;
     serde_json::to_string(&validated)
         .map_err(|e| PyValueError::new_err(format!("Failed to serialize anchors: {e}")))
 }
@@ -389,18 +390,14 @@ fn extract_pose_candidate_json(
     min_torso_fraction: f64,
 ) -> PyResult<String> {
     check_json_size(landmarks_json, "landmarks")?;
-    let landmarks: BTreeMap<String, Landmark> = serde_json::from_str(landmarks_json)
-        .map_err(|e| PyValueError::new_err(format!("Invalid landmarks JSON: {e}")))?;
-    let world_landmarks: Option<BTreeMap<String, Landmark>> =
-        match world_landmarks_json {
-            None => None,
-            Some(raw) => {
-                check_json_size(raw, "world_landmarks")?;
-                Some(serde_json::from_str(raw).map_err(|e| {
-                    PyValueError::new_err(format!("Invalid world_landmarks JSON: {e}"))
-                })?)
-            }
-        };
+    let landmarks = parse_tracking_landmark_map_json(landmarks_json).map_err(core_err_to_py)?;
+    let world_landmarks: Option<BTreeMap<String, Landmark>> = match world_landmarks_json {
+        None => None,
+        Some(raw) => {
+            check_json_size(raw, "world_landmarks")?;
+            Some(parse_tracking_landmark_map_json(raw).map_err(core_err_to_py)?)
+        }
+    };
     let origin = pose_origin.map(|o| normalize_pose_origin(Some(o), PoseOrigin::Detected));
     let cand = extract_pose_candidate(
         detection_index,
@@ -504,8 +501,7 @@ fn filter_and_deduplicate_poses_json(
     analysis_region_json: Option<&str>,
 ) -> PyResult<String> {
     check_json_size(observation_json, "FrameObservation")?;
-    let obs: FrameObservation = serde_json::from_str(observation_json)
-        .map_err(|e| PyValueError::new_err(format!("Invalid FrameObservation JSON: {e}")))?;
+    let obs = parse_tracking_frame_observation_json(observation_json).map_err(core_err_to_py)?;
     let region: Option<AnalysisRegion> =
         match analysis_region_json {
             None => None,
@@ -589,8 +585,8 @@ impl NativeSessionTracker {
     ) -> PyResult<String> {
         check_json_size(observation_json, "FrameObservation")?;
         check_json_size(anchors_json, "TrackAnchor list")?;
-        let obs: FrameObservation = serde_json::from_str(observation_json)
-            .map_err(|e| PyValueError::new_err(format!("Invalid FrameObservation JSON: {e}")))?;
+        let obs =
+            parse_tracking_frame_observation_json(observation_json).map_err(core_err_to_py)?;
         let region: Option<AnalysisRegion> = match analysis_region_json {
             None => None,
             Some(raw) => {

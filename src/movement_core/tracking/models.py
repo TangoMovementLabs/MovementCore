@@ -48,13 +48,26 @@ def _dumps_tracking(obj: Any) -> str:
     return json.dumps(obj, allow_nan=False, separators=(",", ":"))
 
 
+def _f64_to_wire(val: float) -> float | str:
+    f = float(val)
+    if math.isnan(f):
+        return "NaN"
+    if math.isinf(f):
+        return "Infinity" if f > 0 else "-Infinity"
+    return f
+
+
+def _opt_f64_to_wire(val: float | None) -> float | str | None:
+    return None if val is None else _f64_to_wire(val)
+
+
 def _landmark_to_raw(lm: Landmark) -> dict[str, Any]:
     return {
-        "x": float(lm.x),
-        "y": float(lm.y),
-        "z": None if lm.z is None else float(lm.z),
-        "visibility": None if lm.visibility is None else float(lm.visibility),
-        "presence": None if lm.presence is None else float(lm.presence),
+        "x": _f64_to_wire(lm.x),
+        "y": _f64_to_wire(lm.y),
+        "z": _opt_f64_to_wire(lm.z),
+        "visibility": _opt_f64_to_wire(lm.visibility),
+        "presence": _opt_f64_to_wire(lm.presence),
         "origin": normalize_pose_origin(lm.origin),
     }
 

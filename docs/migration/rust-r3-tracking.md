@@ -44,7 +44,7 @@
 | Native wheel develop | `uv run --no-sync maturin develop --release --locked` | `0` | `PASSED` |
 | Python lint | `uv run --no-sync ruff check src tests` | `0` | `PASSED` (`All checks passed!`) |
 | Python typecheck | `uv run --no-sync mypy src tests/unit/test_native_spike.py tests/unit/test_stage_r2_parity.py tests/unit/test_stage_r3_parity.py` | `0` | `PASSED` (`no issues found in 40 source files`) |
-| Python unit & parity suite | `uv run --no-sync pytest -q` | `0` | `PASSED` (`166 passed in 4.25s`, covering `test_tracking.py`, `test_library_only.py`, `test_pipeline_session.py`, and `test_stage_r3_parity.py`) |
+| Python unit & parity suite | `uv run --no-sync pytest -q` | `0` | `PASSED` (`167 passed in 1.38s`, covering `test_tracking.py`, `test_library_only.py`, `test_pipeline_session.py`, and `test_stage_r3_parity.py`) |
 
 ---
 
@@ -68,7 +68,7 @@ tests_run:
   - "uv run --no-sync maturin develop --release --locked (exit 0)"
   - "uv run --no-sync ruff check src tests (exit 0)"
   - "uv run --no-sync mypy src tests/unit/test_native_spike.py tests/unit/test_stage_r2_parity.py tests/unit/test_stage_r3_parity.py (exit 0, 40 files)"
-  - "uv run --no-sync pytest -q (exit 0, 166 passed in 4.25s)"
+  - "uv run --no-sync pytest -q (exit 0, 167 passed in 1.38s)"
 tests_passed:
   - "All Rust pure-crate, WASM compile, Python lint/type, Stage 3 tracking behavioral/cut/anchor/giro/bounded-history tests, and Stage R3 native parity tests"
 tests_failed_or_skipped:

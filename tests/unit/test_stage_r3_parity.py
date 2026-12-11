@@ -132,3 +132,47 @@ def test_stage_r3_anchor_validation_and_size_bound() -> None:
     oversized = " " * (16 * 1024 * 1024 + 1)
     with pytest.raises(ValueError, match="exceeds maximum size"):
         native.validate_anchors_json(oversized)
+
+
+def test_stage_r3_signed_zero_anchors_nonfinite_landmark_extreme_dims_and_neg_cap() -> None:
+    # 1) Signed zero (-0.0 vs +0.0) contradictory anchors must be rejected immediately.
+    with pytest.raises(ValueError, match="Contradictory anchors"):
+        SessionTracker.validate_anchors(
+            [
+                TrackAnchor(slot="A", timestamp=0.0, frame_index=0, pose_index=0),
+                TrackAnchor(slot="B", timestamp=-0.0, frame_index=0, pose_index=0),
+            ]
+        )
+    with pytest.raises(ValueError, match="Contradictory anchors"):
+        SessionTracker.validate_anchors(
+            [
+                TrackAnchor(slot="A", timestamp=1.0, frame_index=1, hip_xy=(0.0, 0.5)),
+                TrackAnchor(slot="B", timestamp=1.0, frame_index=1, hip_xy=(-0.0, 0.5)),
+            ]
+        )
+
+    # 2) Non-finite landmark (e.g. nose x=NaN) must not abort an otherwise trackable frame.
+    pose_nan_nose = _pose(0.35)
+    pose_nan_nose["nose"] = Landmark(float("nan"), 0.2, 0.9, 0.9)
+    tr = SessionTracker("nan-nose")
+    fr = tr.process_observation(0, FrameObservation(0.0, 640, 480, [pose_nan_nose]))
+    assert len(fr.tracks) == 1
+    assert fr.tracks[0].candidate.hip_eligible is True
+    assert fr.tracks[0].candidate.head_eligible is False
+
+    # 3) Missing geometry preserves +inf in AssignmentTrace.candidate_costs.
+    c_no_hip = extract_pose_candidate(
+        0,
+        {"nose": Landmark(0.5, 0.2, 0.9, 0.9)},
+        640,
+        480,
+    )
+    fr_inf = tr.process_candidates(1, 0.1, 640, 480, [c_no_hip])
+    assert fr_inf.trace is not None
+    assert fr_inf.trace.candidate_costs["t001"]["det-0"] == float("inf")
+
+    # 4) Extreme negative dimension -(2**63) clamps safely without overflow/panic.
+    assert canonical_xy(0.5, 0.5, -(2**63), 480) == pytest.approx((0.5, -239.5), abs=1e-12)
+
+    # 5) Standalone validate_anchors applies min cap 64 even for negative max_history_frames.
+    assert SessionTracker.validate_anchors([], max_history_frames=-1) == []

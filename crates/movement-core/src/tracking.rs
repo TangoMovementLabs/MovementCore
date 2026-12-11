@@ -41,9 +41,308 @@ fn origin_priority(origin: PoseOrigin) -> u8 {
 /// Convert normalized image coordinates `(x, y)` to canonical `(X right, Y up)` pixels.
 #[must_use]
 pub fn canonical_xy(x: f64, y: f64, width: i64, height: i64) -> [f64; 2] {
-    let w = (width - 1).max(1) as f64;
-    let h = (height - 1).max(1) as f64;
+    let w = width.saturating_sub(1).max(1) as f64;
+    let h = height.saturating_sub(1).max(1) as f64;
     [x * w, -y * h]
+}
+
+fn canonical_f64_bits(value: f64) -> u64 {
+    let r = round6(value);
+    if r == 0.0 {
+        0.0_f64.to_bits()
+    } else {
+        r.to_bits()
+    }
+}
+
+mod serde_f64_nonfinite {
+    use serde::Serializer;
+
+    pub fn serialize<S: Serializer>(val: &f64, s: S) -> Result<S::Ok, S::Error> {
+        if val.is_nan() {
+            s.serialize_str("NaN")
+        } else if *val == f64::INFINITY {
+            s.serialize_str("Infinity")
+        } else if *val == f64::NEG_INFINITY {
+            s.serialize_str("-Infinity")
+        } else {
+            s.serialize_f64(*val)
+        }
+    }
+
+    pub fn parse_value(v: &serde_json::Value) -> Result<f64, String> {
+        match v {
+            serde_json::Value::Number(n) => n
+                .as_f64()
+                .ok_or_else(|| format!("number out of f64 range: {n}")),
+            serde_json::Value::String(s) => match s.as_str() {
+                "NaN" => Ok(f64::NAN),
+                "Infinity" => Ok(f64::INFINITY),
+                "-Infinity" => Ok(f64::NEG_INFINITY),
+                other => Err(format!("invalid non-finite float string: {other:?}")),
+            },
+            other => Err(format!("expected float or non-finite string, got {other}")),
+        }
+    }
+}
+
+mod serde_opt_f64_nonfinite {
+    use serde::{Deserialize, Deserializer, Serializer, de};
+
+    use super::serde_f64_nonfinite;
+
+    pub fn serialize<S: Serializer>(val: &Option<f64>, s: S) -> Result<S::Ok, S::Error> {
+        match val {
+            None => s.serialize_none(),
+            Some(v) => serde_f64_nonfinite::serialize(v, s),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        if v.is_null() {
+            Ok(None)
+        } else {
+            serde_f64_nonfinite::parse_value(&v)
+                .map(Some)
+                .map_err(de::Error::custom)
+        }
+    }
+}
+
+mod serde_cost_map_nonfinite {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serializer, de, ser::SerializeMap};
+
+    use super::serde_f64_nonfinite;
+
+    pub fn serialize<S: Serializer>(
+        map: &BTreeMap<String, BTreeMap<String, f64>>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut outer = s.serialize_map(Some(map.len()))?;
+        for (tid, inner_map) in map {
+            let mut encoded_inner = serde_json::Map::new();
+            for (cid, &cost) in inner_map {
+                let val = if cost.is_nan() {
+                    serde_json::Value::String("NaN".to_owned())
+                } else if cost == f64::INFINITY {
+                    serde_json::Value::String("Infinity".to_owned())
+                } else if cost == f64::NEG_INFINITY {
+                    serde_json::Value::String("-Infinity".to_owned())
+                } else {
+                    serde_json::Value::from(cost)
+                };
+                encoded_inner.insert(cid.clone(), val);
+            }
+            outer.serialize_entry(tid, &serde_json::Value::Object(encoded_inner))?;
+        }
+        outer.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<String, BTreeMap<String, f64>>, D::Error> {
+        let raw: BTreeMap<String, BTreeMap<String, serde_json::Value>> = BTreeMap::deserialize(d)?;
+        let mut out = BTreeMap::new();
+        for (tid, inner_raw) in raw {
+            let mut inner = BTreeMap::new();
+            for (cid, v) in inner_raw {
+                let f = serde_f64_nonfinite::parse_value(&v).map_err(de::Error::custom)?;
+                inner.insert(cid, f);
+            }
+            out.insert(tid, inner);
+        }
+        Ok(out)
+    }
+}
+
+mod serde_landmark_map_nonfinite {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serializer, de, ser::SerializeMap};
+
+    use crate::contracts::{Landmark, PoseOrigin};
+
+    use super::serde_f64_nonfinite;
+
+    fn encode_f64(v: f64) -> serde_json::Value {
+        if v.is_nan() {
+            serde_json::Value::String("NaN".to_owned())
+        } else if v == f64::INFINITY {
+            serde_json::Value::String("Infinity".to_owned())
+        } else if v == f64::NEG_INFINITY {
+            serde_json::Value::String("-Infinity".to_owned())
+        } else {
+            serde_json::Value::from(v)
+        }
+    }
+
+    fn encode_opt_f64(v: Option<f64>) -> serde_json::Value {
+        match v {
+            None => serde_json::Value::Null,
+            Some(f) => encode_f64(f),
+        }
+    }
+
+    pub fn encode_landmark(lm: &Landmark) -> serde_json::Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("x".to_owned(), encode_f64(lm.x));
+        obj.insert("y".to_owned(), encode_f64(lm.y));
+        obj.insert("z".to_owned(), encode_opt_f64(lm.z));
+        obj.insert("visibility".to_owned(), encode_opt_f64(lm.visibility));
+        obj.insert("presence".to_owned(), encode_opt_f64(lm.presence));
+        obj.insert(
+            "origin".to_owned(),
+            serde_json::Value::String(lm.origin.as_str().to_owned()),
+        );
+        serde_json::Value::Object(obj)
+    }
+
+    pub fn decode_landmark(v: &serde_json::Value) -> Result<Landmark, String> {
+        let obj = v
+            .as_object()
+            .ok_or_else(|| "landmark must be an object".to_owned())?;
+        let x = serde_f64_nonfinite::parse_value(
+            obj.get("x")
+                .ok_or_else(|| "landmark.x required".to_owned())?,
+        )?;
+        let y = serde_f64_nonfinite::parse_value(
+            obj.get("y")
+                .ok_or_else(|| "landmark.y required".to_owned())?,
+        )?;
+        let parse_opt = |key: &str| -> Result<Option<f64>, String> {
+            match obj.get(key) {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(val) => serde_f64_nonfinite::parse_value(val).map(Some),
+            }
+        };
+        let z = parse_opt("z")?;
+        let visibility = parse_opt("visibility")?;
+        let presence = parse_opt("presence")?;
+        let origin = match obj.get("origin").and_then(serde_json::Value::as_str) {
+            Some(s) => PoseOrigin::parse(s).unwrap_or(PoseOrigin::Detected),
+            None => PoseOrigin::Detected,
+        };
+        Ok(Landmark::new(x, y, visibility, presence, z, origin))
+    }
+
+    pub fn serialize<S: Serializer>(
+        map: &BTreeMap<String, Landmark>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut m = s.serialize_map(Some(map.len()))?;
+        for (k, lm) in map {
+            m.serialize_entry(k, &encode_landmark(lm))?;
+        }
+        m.end()
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<String, Landmark>, D::Error> {
+        let raw: BTreeMap<String, serde_json::Value> = BTreeMap::deserialize(d)?;
+        let mut out = BTreeMap::new();
+        for (k, v) in raw {
+            let lm = decode_landmark(&v).map_err(de::Error::custom)?;
+            out.insert(k, lm);
+        }
+        Ok(out)
+    }
+}
+
+mod serde_opt_landmark_map_nonfinite {
+    use std::collections::BTreeMap;
+
+    use serde::{Deserialize, Deserializer, Serializer, de};
+
+    use crate::contracts::Landmark;
+
+    use super::serde_landmark_map_nonfinite;
+
+    pub fn serialize<S: Serializer>(
+        val: &Option<BTreeMap<String, Landmark>>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        match val {
+            None => s.serialize_none(),
+            Some(map) => serde_landmark_map_nonfinite::serialize(map, s),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<BTreeMap<String, Landmark>>, D::Error> {
+        let v = serde_json::Value::deserialize(d)?;
+        if v.is_null() {
+            return Ok(None);
+        }
+        let obj = v
+            .as_object()
+            .ok_or_else(|| de::Error::custom("world_landmarks must be an object or null"))?;
+        let mut out = BTreeMap::new();
+        for (k, lv) in obj {
+            let lm =
+                serde_landmark_map_nonfinite::decode_landmark(lv).map_err(de::Error::custom)?;
+            out.insert(k.clone(), lm);
+        }
+        Ok(Some(out))
+    }
+}
+
+/// Parse a landmark map JSON payload that may contain non-finite float strings (`"NaN"`, `"Infinity"`, `"-Infinity"`).
+pub fn parse_tracking_landmark_map_json(
+    payload: &str,
+) -> Result<BTreeMap<String, Landmark>, CoreError> {
+    let raw: BTreeMap<String, serde_json::Value> = serde_json::from_str(payload)
+        .map_err(|e| CoreError::ContractValidation(format!("Invalid landmarks JSON: {e}")))?;
+    let mut out = BTreeMap::new();
+    for (k, v) in raw {
+        let lm = serde_landmark_map_nonfinite::decode_landmark(&v)
+            .map_err(CoreError::ContractValidation)?;
+        out.insert(k, lm);
+    }
+    Ok(out)
+}
+
+/// Parse a `FrameObservation` JSON payload for tracking that may contain non-finite landmark floats.
+pub fn parse_tracking_frame_observation_json(payload: &str) -> Result<FrameObservation, CoreError> {
+    #[derive(Deserialize)]
+    struct RawFrame {
+        timestamp: f64,
+        width: i64,
+        height: i64,
+        poses: Vec<BTreeMap<String, serde_json::Value>>,
+        #[serde(default)]
+        world_poses: Vec<BTreeMap<String, serde_json::Value>>,
+        #[serde(default)]
+        pose_origins: Vec<PoseOrigin>,
+    }
+    let raw: RawFrame = serde_json::from_str(payload).map_err(|e| {
+        CoreError::ContractValidation(format!("Invalid FrameObservation JSON: {e}"))
+    })?;
+    let decode_poses = |list: Vec<BTreeMap<String, serde_json::Value>>| -> Result<Vec<BTreeMap<String, Landmark>>, CoreError> {
+        let mut out = Vec::with_capacity(list.len());
+        for pose in list {
+            let mut decoded = BTreeMap::new();
+            for (k, v) in pose {
+                let lm = serde_landmark_map_nonfinite::decode_landmark(&v)
+                    .map_err(CoreError::ContractValidation)?;
+                decoded.insert(k, lm);
+            }
+            out.push(decoded);
+        }
+        Ok(out)
+    };
+    Ok(FrameObservation {
+        timestamp: raw.timestamp,
+        width: raw.width,
+        height: raw.height,
+        poses: decode_poses(raw.poses)?,
+        world_poses: decode_poses(raw.world_poses)?,
+        pose_origins: raw.pose_origins,
+    })
 }
 
 fn round_decimals(value: f64, scale: f64) -> f64 {
@@ -247,7 +546,9 @@ impl TrackingConfig {
 pub struct TrackCandidate {
     pub detection_index: i64,
     pub detection_id: String,
+    #[serde(with = "serde_landmark_map_nonfinite")]
     pub landmarks: BTreeMap<String, Landmark>,
+    #[serde(with = "serde_opt_landmark_map_nonfinite")]
     pub world_landmarks: Option<BTreeMap<String, Landmark>>,
     pub hip_norm: Option<[f64; 2]>,
     pub hip_px: Option<[f64; 2]>,
@@ -281,9 +582,11 @@ pub struct AssignmentTrace {
     pub frame_index: i64,
     pub timestamp: f64,
     pub candidate_ids: Vec<String>,
+    #[serde(with = "serde_cost_map_nonfinite")]
     pub candidate_costs: BTreeMap<String, BTreeMap<String, f64>>,
     pub chosen_assignments: BTreeMap<String, String>,
     pub unassigned_detection_ids: Vec<String>,
+    #[serde(with = "serde_opt_f64_nonfinite")]
     pub margin: Option<f64>,
     pub shot_cut: bool,
     pub identity_break: bool,
@@ -299,7 +602,9 @@ pub struct TrackedObservation {
     pub detection_id: String,
     pub candidate: TrackCandidate,
     pub identity: IdentityRecord,
+    #[serde(with = "serde_opt_f64_nonfinite")]
     pub innovation: Option<f64>,
+    #[serde(with = "serde_opt_f64_nonfinite")]
     pub margin: Option<f64>,
 }
 
@@ -885,7 +1190,7 @@ fn validate_anchors_inner(anchors: &[TrackAnchor]) -> Result<Vec<TrackAnchor>, C
                 "TrackAnchor.timestamp must be finite".to_owned(),
             ));
         }
-        let ts_key = round6(anc.timestamp).to_bits();
+        let ts_key = canonical_f64_bits(anc.timestamp);
         let key = (anc.slot.clone(), anc.frame_index, ts_key);
         if let Some(prev) = by_slot_time.get(&key) {
             let same_pose = anc.pose_index == prev.pose_index;
@@ -906,7 +1211,7 @@ fn validate_anchors_inner(anchors: &[TrackAnchor]) -> Result<Vec<TrackAnchor>, C
         if anc.pose_index.is_some() || anc.hip_xy.is_some() {
             let norm_hip = anc
                 .hip_xy
-                .map(|h| (round6(h[0]).to_bits(), round6(h[1]).to_bits()));
+                .map(|h| (canonical_f64_bits(h[0]), canonical_f64_bits(h[1])));
             let tkey = (anc.frame_index, ts_key, anc.pose_index, norm_hip);
             if let Some(existing_slot) = by_target_time.get(&tkey) {
                 if existing_slot != &anc.slot {
@@ -1526,7 +1831,7 @@ impl SessionTracker {
             .map(|st| st.track_id.clone())
             .collect();
 
-        // Record costs for trace visibility.
+        // Record costs for trace visibility (preserving `+inf` matching Python `round(inf, 6)`).
         for tid in &unmatched_active {
             if let Some(pos) = self.find_track_pos(tid) {
                 let st = &self.active_tracks[pos];
@@ -1534,9 +1839,8 @@ impl SessionTracker {
                 for &ci in &rem_cands {
                     let c = &candidates[ci];
                     let cost = assignment_cost(st, c, t, default_scale, &cfg);
-                    if cost.is_finite() {
-                        per_cand.insert(c.detection_id.clone(), round6(cost));
-                    }
+                    let recorded = if cost.is_finite() { round6(cost) } else { cost };
+                    per_cand.insert(c.detection_id.clone(), recorded);
                 }
                 candidate_costs.insert(tid.clone(), per_cand);
             }

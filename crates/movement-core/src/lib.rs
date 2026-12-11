@@ -33,7 +33,8 @@ pub use tracking::{
     AnalysisRegion, AssignmentTrace, CORE_LANDMARKS, SessionTracker, TrackAnchor, TrackCandidate,
     TrackStateSnapshot, TrackedFrame, TrackedObservation, TrackingConfig, TrackingResult,
     are_near_duplicate_candidates, canonical_xy, extract_pose_candidate,
-    filter_and_deduplicate_candidates, filter_and_deduplicate_poses, track_sequence,
+    filter_and_deduplicate_candidates, filter_and_deduplicate_poses,
+    parse_tracking_frame_observation_json, parse_tracking_landmark_map_json, track_sequence,
     validate_anchors,
 };
 
