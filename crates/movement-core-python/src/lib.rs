@@ -351,36 +351,48 @@ fn validate_tracking_config_json(payload: &str) -> PyResult<String> {
         .map_err(|e| PyValueError::new_err(format!("Failed to serialize TrackingConfig: {e}")))
 }
 
+#[derive(Debug, Clone, Copy)]
+enum AnchorCapArg {
+    Bounded(usize),
+    Unbounded,
+}
+
+impl<'py> FromPyObject<'py> for AnchorCapArg {
+    fn extract_bound(ob: &Bound<'py, PyAny>) -> PyResult<Self> {
+        if ob.is_none() {
+            return Ok(Self::Unbounded);
+        }
+        if ob.is_instance_of::<pyo3::types::PyBool>() || !ob.is_instance_of::<pyo3::types::PyInt>()
+        {
+            return Err(PyValueError::new_err(
+                "max_history_frames must be an int or None",
+            ));
+        }
+        if let Ok(u) = ob.extract::<usize>() {
+            return Ok(Self::Bounded(u.max(64)));
+        }
+        // Call built-in `int.__lt__(ob, 0)` directly so int subclasses cannot hijack `__lt__`.
+        let int_type = ob.py().get_type::<pyo3::types::PyInt>();
+        let is_neg: bool = int_type.getattr("__lt__")?.call1((ob, 0_i64))?.extract()?;
+        if is_neg {
+            Ok(Self::Bounded(64))
+        } else {
+            // Positive integer > usize::MAX cannot be exceeded by an in-memory Vec.
+            Ok(Self::Unbounded)
+        }
+    }
+}
+
 /// Validate and canonically sort a `Vec<TrackAnchor>` JSON payload in Rust.
 #[pyfunction]
-#[pyo3(signature = (payload, max_history_frames=None))]
-fn validate_anchors_json(
-    payload: &str,
-    max_history_frames: Option<&Bound<'_, PyAny>>,
-) -> PyResult<String> {
+#[pyo3(signature = (payload, max_history_frames=AnchorCapArg::Bounded(4096)))]
+fn validate_anchors_json(payload: &str, max_history_frames: AnchorCapArg) -> PyResult<String> {
     check_json_size(payload, "TrackAnchor list")?;
     let anchors: Vec<TrackAnchor> = serde_json::from_str(payload)
         .map_err(|e| PyValueError::new_err(format!("Invalid TrackAnchor JSON: {e}")))?;
-    let effective_cap: Option<usize> = match max_history_frames {
-        None => None,
-        Some(obj) if obj.is_none() => None,
-        Some(obj) => {
-            if obj.is_instance_of::<pyo3::types::PyBool>()
-                || !obj.is_instance_of::<pyo3::types::PyInt>()
-            {
-                return Err(PyValueError::new_err(
-                    "max_history_frames must be an int or None",
-                ));
-            }
-            if let Ok(u) = obj.extract::<usize>() {
-                Some(u.max(64))
-            } else if obj.lt(0_i64)? {
-                Some(64)
-            } else {
-                // Positive integer > usize::MAX cannot be exceeded by an in-memory Vec.
-                None
-            }
-        }
+    let effective_cap = match max_history_frames {
+        AnchorCapArg::Bounded(cap) => Some(cap),
+        AnchorCapArg::Unbounded => None,
     };
     let validated = validate_anchors(&anchors, effective_cap).map_err(core_err_to_py)?;
     serde_json::to_string(&validated)
