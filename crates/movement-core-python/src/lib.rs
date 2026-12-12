@@ -709,8 +709,22 @@ impl HostCompute for PyHostCompute<'_> {
             "selected_landmark_set": ctx.selected_landmark_set,
         })
         .to_string();
-        let deps_json =
-            serde_json::Value::Array(deps.iter().map(MetricValue::to_wire).collect()).to_string();
+        let deps_json = serde_json::Value::Array(
+            deps.iter()
+                .zip(defn.dependencies.iter())
+                .map(|(dep, dep_id)| {
+                    let mut wire = dep.to_wire();
+                    if let Some(obj) = wire.as_object_mut() {
+                        obj.insert(
+                            "dep_id".to_owned(),
+                            serde_json::Value::String(dep_id.clone()),
+                        );
+                    }
+                    wire
+                })
+                .collect(),
+        )
+        .to_string();
         let py = self.dispatch.py();
         let raw = match self
             .dispatch

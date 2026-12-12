@@ -87,6 +87,15 @@ impl From<CoreError> for MetricError {
     }
 }
 
+/// Python-style list repr of the valid coordinate systems (`['a', 'b', 'c']`).
+fn coordinate_systems_repr() -> String {
+    let items: Vec<String> = VALID_COORDINATE_SYSTEMS
+        .iter()
+        .map(|s| py_repr(s))
+        .collect();
+    format!("[{}]", items.join(", "))
+}
+
 /// Python-style `repr()` of a string for error-message parity.
 fn py_repr(s: &str) -> String {
     let quote = if s.contains('\'') && !s.contains('"') {
@@ -105,6 +114,9 @@ fn py_repr(s: &str) -> String {
             c if c == quote => {
                 out.push('\\');
                 out.push(c);
+            }
+            c if (c as u32) < 0x20 || (0x7f..=0xa0).contains(&(c as u32)) || c == '\u{ad}' => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
             }
             c => out.push(c),
         }
@@ -173,7 +185,8 @@ impl MetricDefinition {
         require_nonempty(&self.unit, "MetricDefinition.unit")?;
         if !VALID_COORDINATE_SYSTEMS.contains(&self.coordinate_system.as_str()) {
             return Err(MetricError::Value(format!(
-                "MetricDefinition.coordinate_system must be one of {VALID_COORDINATE_SYSTEMS:?}"
+                "MetricDefinition.coordinate_system must be one of {}",
+                coordinate_systems_repr()
             )));
         }
         for (idx, lset) in self.required_landmark_sets.iter().enumerate() {
@@ -598,42 +611,49 @@ impl MetricRegistry {
         let mut visited: BTreeSet<String> = BTreeSet::new();
         let mut order: Vec<String> = Vec::new();
 
-        fn visit(
-            reg: &MetricRegistry,
-            mid: &str,
-            visiting: &mut Vec<String>,
-            visited: &mut BTreeSet<String>,
-            order: &mut Vec<String>,
-        ) -> Result<(), MetricError> {
-            if visited.contains(mid) {
-                return Ok(());
-            }
-            if let Some(idx) = visiting.iter().position(|v| v == mid) {
-                let mut cycle: Vec<&str> = visiting[idx..].iter().map(String::as_str).collect();
-                cycle.push(mid);
-                return Err(MetricError::Cycle(format!(
-                    "Metric dependency cycle detected: {}",
-                    cycle.join(" -> ")
-                )));
-            }
-            let Some((defn, _)) = reg.entries.get(mid) else {
-                return Err(MetricError::Unknown(format!(
-                    "Unknown metric or dependency: {}",
-                    py_repr(mid)
-                )));
-            };
-            visiting.push(mid.to_owned());
-            for dep in &defn.dependencies {
-                visit(reg, dep, visiting, visited, order)?;
-            }
-            visiting.pop();
-            visited.insert(mid.to_owned());
-            order.push(mid.to_owned());
-            Ok(())
-        }
-
+        // Iterative post-order DFS (no native recursion) preserving dependency order and the
+        // exact cycle path reporting of the recursive baseline.
         for req in &dedup_requested {
-            visit(self, req, &mut visiting, &mut visited, &mut order)?;
+            let mut stack: Vec<(String, usize)> = Vec::new();
+            let mut pending: Option<String> = Some(req.clone());
+            loop {
+                if let Some(mid) = pending.take() {
+                    if !visited.contains(&mid) {
+                        if let Some(idx) = visiting.iter().position(|v| *v == mid) {
+                            let mut cycle: Vec<&str> =
+                                visiting[idx..].iter().map(String::as_str).collect();
+                            cycle.push(mid.as_str());
+                            return Err(MetricError::Cycle(format!(
+                                "Metric dependency cycle detected: {}",
+                                cycle.join(" -> ")
+                            )));
+                        }
+                        if !self.entries.contains_key(&mid) {
+                            return Err(MetricError::Unknown(format!(
+                                "Unknown metric or dependency: {}",
+                                py_repr(&mid)
+                            )));
+                        }
+                        visiting.push(mid.clone());
+                        stack.push((mid, 0));
+                    }
+                }
+                let Some((mid, idx)) = stack.last().cloned() else {
+                    break;
+                };
+                let deps = &self.entries[&mid].0.dependencies;
+                if idx < deps.len() {
+                    if let Some(top) = stack.last_mut() {
+                        top.1 += 1;
+                    }
+                    pending = Some(deps[idx].clone());
+                } else {
+                    stack.pop();
+                    visiting.pop();
+                    visited.insert(mid.clone());
+                    order.push(mid);
+                }
+            }
         }
 
         let intermediates: Vec<String> = order
@@ -732,7 +752,8 @@ impl MetricRegistry {
         }
         if !VALID_COORDINATE_SYSTEMS.contains(&opts.coordinate_system.as_str()) {
             return Err(MetricError::Value(format!(
-                "coordinate_system must be one of {VALID_COORDINATE_SYSTEMS:?}"
+                "coordinate_system must be one of {}",
+                coordinate_systems_repr()
             )));
         }
 
@@ -1195,20 +1216,43 @@ struct HostValueWire {
     landmark_set_used: Option<Vec<String>>,
     pose_origin: String,
     handle: u64,
+    #[serde(default)]
+    bundle: Option<HostBundleWire>,
+}
+
+#[derive(Deserialize)]
+struct HostBundleWire {
+    head_forward: f64,
+    head_inclination: f64,
+    trunk_inclination: f64,
 }
 
 /// Parse the host callback result wire (`metric_id`, `quality`, `handle`, ...) into a
-/// [`MetricValue`] carrying an opaque `host_handle`.
+/// [`MetricValue`] carrying an opaque `host_handle`. A `bundle` payload is preserved so host
+/// overrides of the sagittal intermediate keep feeding native dependent metrics.
 pub fn parse_host_metric_value_json(payload: &str) -> Result<MetricValue, String> {
+    if payload.len() > crate::contracts::MAX_JSON_BYTES {
+        return Err(format!(
+            "host metric value JSON exceeds maximum size ({} bytes)",
+            crate::contracts::MAX_JSON_BYTES
+        ));
+    }
     let wire: HostValueWire =
         serde_json::from_str(payload).map_err(|e| format!("invalid host metric value: {e}"))?;
     let pose_origin = PoseOrigin::parse(&wire.pose_origin)
         .ok_or_else(|| "invalid host metric pose_origin".to_owned())?;
+    let value = wire.bundle.map(|b| {
+        MetricPayload::Bundle(SagittalAngles {
+            head_forward: b.head_forward,
+            head_inclination: b.head_inclination,
+            trunk_inclination: b.trunk_inclination,
+        })
+    });
     Ok(MetricValue {
         metric_id: wire.metric_id,
         version: wire.version,
         unit: wire.unit,
-        value: None,
+        value,
         quality: QualityResult {
             valid: wire.quality.valid,
             reason: wire.quality.reason,
@@ -1391,5 +1435,22 @@ mod tests {
             "propagated_pose_excluded_by_policy"
         );
         assert_eq!(res.execution_counts["head_forward"], 0);
+    }
+
+    #[test]
+    fn host_metric_value_json_enforces_exact_max_json_bytes_boundary() {
+        let prefix =
+            r#"{"metric_id":"m","version":"1.0","unit":"u","quality":{"valid":false,"reason":""#;
+        let suffix =
+            r#"","view_width":null},"landmark_set_used":null,"pose_origin":"detected","handle":0}"#;
+        let exact_pad = crate::contracts::MAX_JSON_BYTES - prefix.len() - suffix.len();
+        let at_limit = format!("{prefix}{}{suffix}", "a".repeat(exact_pad));
+        assert_eq!(at_limit.len(), crate::contracts::MAX_JSON_BYTES);
+        assert!(parse_host_metric_value_json(&at_limit).is_ok());
+
+        let over_limit = format!("{prefix}{}{suffix}", "a".repeat(exact_pad + 1));
+        assert_eq!(over_limit.len(), crate::contracts::MAX_JSON_BYTES + 1);
+        let err = parse_host_metric_value_json(&over_limit).unwrap_err();
+        assert!(err.contains("exceeds maximum size"));
     }
 }

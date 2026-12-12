@@ -15,6 +15,7 @@ from typing import Any, Literal, NoReturn
 
 from movement_core._backend import load_native
 from movement_core.contracts import (
+    VALID_COORDINATE_SYSTEMS,
     ContractValidationError,
     CoordinateSystem,
     Landmark,
@@ -43,6 +44,7 @@ _NATIVE = load_native()
 MetricComputeFn = Callable[[MetricEvaluationContext, Mapping[str, MetricValue]], MetricValue]
 
 _ERR_PREFIX = "MCERR|"
+_BUNDLE_KEYS = ("head_forward", "head_inclination", "trunk_inclination")
 
 
 def _f64_wire(value: float) -> float | str:
@@ -199,6 +201,8 @@ class MetricRegistry:
         for raw_id in ids:
             if not isinstance(raw_id, str):
                 raise TypeError("Every requested metric ID must be a string")
+            if not raw_id.strip():
+                raise MetricRegistryError("Metric IDs must be non-empty strings")
         try:
             data = json.loads(self._native.resolve_plan_json(ids))
         except ValueError as exc:
@@ -255,12 +259,13 @@ class MetricRegistry:
             raise ValueError("height must be an int >= 1")
         if eff_facing not in ("right", "left"):
             raise ValueError("facing must be 'right' or 'left'")
-        if not isinstance(coordinate_system, str) or not coordinate_system:
-            raise ValueError("coordinate_system must be a valid coordinate system")
+        if not isinstance(coordinate_system, str) or coordinate_system not in VALID_COORDINATE_SYSTEMS:
+            raise ValueError(
+                f"coordinate_system must be one of {sorted(VALID_COORDINATE_SYSTEMS)}"
+            )
 
-        if isinstance(eff_conf, bool) or not isinstance(eff_conf, int | float):
-            raise TypeError("confidence must be a finite number")
-        if not math.isfinite(float(eff_conf)):
+        conf_value = float(eff_conf)
+        if not math.isfinite(conf_value):
             raise ValueError("confidence must be finite")
         eff_params = dict(params) if params is not None else {}
         side = eff_params.get("side")
@@ -272,7 +277,7 @@ class MetricRegistry:
         options_json = json.dumps(
             {
                 "facing": eff_facing,
-                "confidence": float(eff_conf),
+                "confidence": conf_value,
                 "pose_origin": explicit_origin,
                 "coordinate_system": coordinate_system,
                 "allow_propagated": bool(eff_allow_prop),
@@ -290,9 +295,10 @@ class MetricRegistry:
         )
 
         store: list[MetricValue] = []
+        callbacks = dict(self._callbacks)  # snapshot consistent with the native registry clone
 
         def _dispatch(metric_id: str, ctx_json: str, deps_json: str) -> str:
-            fn = self._callbacks[metric_id]
+            fn = callbacks[metric_id]
             ctx_data = json.loads(ctx_json)
             sel = ctx_data["selected_landmark_set"]
             ctx = MetricEvaluationContext(
@@ -307,19 +313,30 @@ class MetricRegistry:
                 params=eff_params,
                 selected_landmark_set=None if sel is None else tuple(sel),
             )
-            dep_ids = self.get_definition(metric_id).dependencies
             dep_map: dict[str, MetricValue] = {}
-            for dep_id, wire in zip(dep_ids, json.loads(deps_json), strict=True):
+            for wire in json.loads(deps_json):
                 handle = wire["host_handle"]
-                dep_map[dep_id] = store[handle] if handle is not None else _value_from_wire(wire)
+                dep_map[wire["dep_id"]] = (
+                    store[handle] if handle is not None else _value_from_wire(wire)
+                )
             val = fn(ctx, dep_map)
             if not isinstance(val, MetricValue):
                 raise TypeError(
                     f"Metric {metric_id!r} compute callable must return a MetricValue"
                 )
             store.append(val)
+            bundle: dict[str, float] | None = None
+            raw_val = val.value
+            if isinstance(raw_val, dict) and all(
+                isinstance(raw_val.get(k), int | float)
+                and not isinstance(raw_val.get(k), bool)
+                and math.isfinite(float(raw_val[k]))
+                for k in _BUNDLE_KEYS
+            ):
+                bundle = {k: float(raw_val[k]) for k in _BUNDLE_KEYS}
             return json.dumps(
                 {
+                    "bundle": bundle,
                     "metric_id": val.metric_id,
                     "version": val.version,
                     "unit": val.unit,
