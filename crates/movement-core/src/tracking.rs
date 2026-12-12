@@ -55,6 +55,11 @@ fn canonical_f64_bits(value: f64) -> u64 {
     }
 }
 
+/// Parse a JSON number or a non-finite string (`"NaN"`, `"Infinity"`, `"-Infinity"`) into `f64`.
+pub(crate) fn parse_nonfinite_f64(v: &serde_json::Value) -> Result<f64, String> {
+    serde_f64_nonfinite::parse_value(v)
+}
+
 mod serde_f64_nonfinite {
     use serde::Serializer;
 
