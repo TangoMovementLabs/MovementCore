@@ -17,6 +17,12 @@ use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
+use movement_core::metrics::{
+    ComputeError, EvalContext, ExecOptions, HostCompute, MetricDefinition, MetricError,
+    MetricExecutionPlan, MetricRegistry, MetricValue, parse_host_metric_value_json,
+    parse_metric_pose_json,
+};
+
 type LandmarkTuple = (f64, f64, Option<f64>, Option<f64>);
 type FullLandmarkEntry = (
     String,
@@ -675,6 +681,161 @@ impl NativeSessionTracker {
     }
 }
 
+/// Convert a typed metric error into a tagged `ValueError` the Python facade maps to a class.
+fn metric_err_to_py(err: &MetricError) -> PyErr {
+    PyValueError::new_err(format!("MCERR|{}|{}", err.kind(), err.message()))
+}
+
+/// Trusted Python dispatch callback implementing [`HostCompute`].
+struct PyHostCompute<'py> {
+    dispatch: Bound<'py, PyAny>,
+    error: Option<PyErr>,
+}
+
+impl HostCompute for PyHostCompute<'_> {
+    fn compute(
+        &mut self,
+        defn: &MetricDefinition,
+        ctx: &EvalContext,
+        deps: &[MetricValue],
+    ) -> Result<MetricValue, ComputeError> {
+        let ctx_json = serde_json::json!({
+            "width": ctx.width,
+            "height": ctx.height,
+            "facing": ctx.facing,
+            "confidence": ctx.confidence,
+            "pose_origin": ctx.pose_origin.as_str(),
+            "coordinate_system": ctx.coordinate_system,
+            "selected_landmark_set": ctx.selected_landmark_set,
+        })
+        .to_string();
+        let deps_json =
+            serde_json::Value::Array(deps.iter().map(MetricValue::to_wire).collect()).to_string();
+        let py = self.dispatch.py();
+        let raw = match self
+            .dispatch
+            .call1((defn.metric_id.as_str(), ctx_json, deps_json))
+        {
+            Ok(obj) => obj,
+            Err(err) => {
+                if err.is_instance_of::<PyValueError>(py) {
+                    return Err(ComputeError::Value(err.value(py).to_string()));
+                }
+                self.error = Some(err);
+                return Err(ComputeError::Fatal(
+                    "host metric callback raised".to_owned(),
+                ));
+            }
+        };
+        let text: String = match raw.extract() {
+            Ok(t) => t,
+            Err(err) => {
+                self.error = Some(err);
+                return Err(ComputeError::Fatal(
+                    "host metric dispatch returned non-str".to_owned(),
+                ));
+            }
+        };
+        parse_host_metric_value_json(&text).map_err(ComputeError::Fatal)
+    }
+}
+
+/// Instance-scoped native metric registry and deterministic DAG executor.
+#[pyclass]
+pub struct NativeMetricRegistry {
+    inner: MetricRegistry,
+}
+
+#[pymethods]
+impl NativeMetricRegistry {
+    #[new]
+    fn new() -> Self {
+        Self {
+            inner: MetricRegistry::new(),
+        }
+    }
+
+    fn register_builtins(&mut self) {
+        self.inner.register_builtins();
+    }
+
+    #[pyo3(signature = (definition_json, overwrite=false))]
+    fn register_host_json(&mut self, definition_json: &str, overwrite: bool) -> PyResult<()> {
+        check_json_size(definition_json, "MetricDefinition")?;
+        let defn: MetricDefinition = serde_json::from_str(definition_json)
+            .map_err(|e| PyValueError::new_err(format!("Invalid MetricDefinition JSON: {e}")))?;
+        self.inner
+            .register_host(defn, overwrite)
+            .map_err(|e| metric_err_to_py(&e))
+    }
+
+    fn get_definition_json(&self, metric_id: &str) -> PyResult<String> {
+        let defn = self
+            .inner
+            .get_definition(metric_id)
+            .map_err(|e| metric_err_to_py(&e))?;
+        serde_json::to_string(defn)
+            .map_err(|e| PyValueError::new_err(format!("Failed to serialize definition: {e}")))
+    }
+
+    #[pyo3(signature = (include_intermediates=false))]
+    fn list_metrics(&self, include_intermediates: bool) -> Vec<String> {
+        self.inner.list_metrics(include_intermediates)
+    }
+
+    fn resolve_plan_json(&self, requested: Vec<String>) -> PyResult<String> {
+        let plan = self
+            .inner
+            .resolve_plan(&requested)
+            .map_err(|e| metric_err_to_py(&e))?;
+        serde_json::to_string(&plan)
+            .map_err(|e| PyValueError::new_err(format!("Failed to serialize plan: {e}")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_json(
+        slf: &Bound<'_, Self>,
+        plan_json: &str,
+        pose_json: &str,
+        width: i64,
+        height: i64,
+        options_json: &str,
+        dispatch: Bound<'_, PyAny>,
+    ) -> PyResult<String> {
+        check_json_size(plan_json, "MetricExecutionPlan")?;
+        check_json_size(pose_json, "pose")?;
+        check_json_size(options_json, "ExecOptions")?;
+        // Snapshot so host callbacks may re-enter and mutate the Python-visible registry.
+        let registry = slf.borrow().inner.clone();
+        let plan: MetricExecutionPlan = serde_json::from_str(plan_json)
+            .map_err(|e| PyValueError::new_err(format!("Invalid plan JSON: {e}")))?;
+        let pose = parse_metric_pose_json(pose_json).map_err(core_err_to_py)?;
+        let opts: ExecOptions = serde_json::from_str(options_json)
+            .map_err(|e| PyValueError::new_err(format!("Invalid options JSON: {e}")))?;
+        let mut host = PyHostCompute {
+            dispatch,
+            error: None,
+        };
+        let outcome = registry.execute(&plan, &pose, width, height, &opts, &mut host);
+        if let Some(err) = host.error.take() {
+            return Err(err);
+        }
+        let result = outcome.map_err(|e| metric_err_to_py(&e))?;
+        let counts: serde_json::Map<String, serde_json::Value> = result
+            .execution_counts
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::Value::from(*v)))
+            .collect();
+        let body = serde_json::json!({
+            "plan": result.plan,
+            "result_ids": result.result_ids,
+            "results": result.results.iter().map(MetricValue::to_wire).collect::<Vec<_>>(),
+            "execution_counts": counts,
+        });
+        Ok(body.to_string())
+    }
+}
+
 /// Return diagnostic metadata about the loaded Rust native extension.
 #[pyfunction]
 fn backend_info() -> (&'static str, &'static str, &'static str) {
@@ -688,6 +849,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("CONTRACT_VERSION", CONTRACT_VERSION)?;
     m.add_class::<NativeLandmark>()?;
     m.add_class::<NativeSessionTracker>()?;
+    m.add_class::<NativeMetricRegistry>()?;
     m.add_function(wrap_pyfunction!(pixel_xy, m)?)?;
     m.add_function(wrap_pyfunction!(wrapped_deg, m)?)?;
     m.add_function(wrap_pyfunction!(reliable_landmark, m)?)?;

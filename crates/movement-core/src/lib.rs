@@ -8,6 +8,7 @@
 
 pub mod contracts;
 pub mod geometry;
+pub mod metrics;
 pub mod quality;
 pub mod tracking;
 
