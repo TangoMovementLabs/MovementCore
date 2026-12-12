@@ -1,19 +1,25 @@
 #![forbid(unsafe_code)]
 
-//! Pure Rust, UI-independent movement analysis core (`MC-RUST-001` Stage R2).
+//! Pure Rust, UI-independent movement analysis core (`MC-RUST-001` Stage R5).
 //!
 //! This crate intentionally excludes Python/PyO3, NumPy, ML inference, GUI,
 //! network, and filesystem runtime dependencies so the same numerical engine
 //! compiles across desktop, WebAssembly (`wasm32-unknown-unknown`), and mobile targets.
 
+pub mod calibration;
 pub mod contracts;
 pub mod geometry;
 pub mod metrics;
 pub mod quality;
+pub mod temporal;
 pub mod tracking;
 
 use thiserror::Error;
 
+pub use calibration::{
+    BaselineConfig, BaselineEstimate, IntervalSummary, RepeatabilityResult, TimeInterval,
+    check_repeatability, estimate_baseline, linear_quantile, summarize_intervals,
+};
 pub use contracts::{
     CONTRACT_VERSION, CoordinateSystem, ENVELOPE_SCHEMA_VERSION, ExternalTrackIdPolicy,
     FrameObservation, FrameToEnvelopeOptions, IdentityRecord, IdentityState,
@@ -30,6 +36,11 @@ pub use geometry::{
     wrapped_i64,
 };
 pub use quality::reliable;
+pub use temporal::{
+    TemporalConfig, TemporalEvaluator, TemporalEvent, TemporalSample, TemporalSemantics,
+    TemporalState, TemporalThreshold, exponential_smooth_step, smooth_series_batch,
+    smooth_series_causal,
+};
 pub use tracking::{
     AnalysisRegion, AssignmentTrace, CORE_LANDMARKS, SessionTracker, TrackAnchor, TrackCandidate,
     TrackStateSnapshot, TrackedFrame, TrackedObservation, TrackingConfig, TrackingResult,

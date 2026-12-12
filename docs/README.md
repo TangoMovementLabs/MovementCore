@@ -16,6 +16,7 @@
 - [Rust Migration Stage R2 Contracts, Quality & Geometry](migration/rust-r2-contracts-quality-geometry.md)
 - [Rust Migration Stage R3 Tracking](migration/rust-r3-tracking.md)
 - [Rust Migration Stage R4 Metrics & Plugins](migration/rust-r4-metrics-plugins.md)
+- [Rust Migration Stage R5 Temporal & Calibration](migration/rust-r5-temporal-calibration.md)
 - [Rust Migration Public API & Private-Access Ledger](migration/rust-api-and-private-access-ledger.md)
 - [Rust Migration Test, Schema & Fixture Inventory](migration/rust-test-and-fixture-report.md)
 - [Rust Migration ADRs (`R01`–`R08`)](adr/ADR-R01-through-R08-rust-migration.md)

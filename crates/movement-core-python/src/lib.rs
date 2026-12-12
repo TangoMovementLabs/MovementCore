@@ -1,17 +1,20 @@
-//! PyO3 native extension (`movement_core._native`) for MovementCore (`MC-RUST-001` Stage R3).
+//! PyO3 native extension (`movement_core._native`) for MovementCore (`MC-RUST-001` Stage R5).
 
 use std::collections::BTreeMap;
 
 use movement_core::{
-    AnalysisRegion, CONTRACT_VERSION, CoordinateSystem, CoreError, ENGINE_BACKEND,
-    FrameObservation, FrameToEnvelopeOptions, Landmark, PoseOrigin, SessionTracker, TrackAnchor,
-    TrackCandidate, TrackingConfig, VERSION, are_near_duplicate_candidates, calculate,
-    canonical_xy, envelope_to_frame_observation, extract_pose_candidate,
-    filter_and_deduplicate_candidates, filter_and_deduplicate_poses, frame_observation_to_envelope,
-    infer_pose_origin, normalize_pose_origin, parse_observation_json, parse_sequence_json,
-    parse_tracking_frame_observation_json, parse_tracking_landmark_map_json, pixel, reliable,
-    seconds_to_timestamp_ms, serialize_observation_json, serialize_sequence_json, tag_pose_origin,
-    timestamp_ms_to_seconds, torso_axis_alignment, validate_anchors, wrapped, wrapped_i64,
+    AnalysisRegion, BaselineConfig, CONTRACT_VERSION, CoordinateSystem, CoreError, ENGINE_BACKEND,
+    FrameObservation, FrameToEnvelopeOptions, Landmark, PoseOrigin, SessionTracker, TemporalConfig,
+    TemporalEvaluator, TemporalEvent, TemporalThreshold, TimeInterval, TrackAnchor, TrackCandidate,
+    TrackingConfig, VERSION, are_near_duplicate_candidates, calculate, canonical_xy,
+    check_repeatability, envelope_to_frame_observation, estimate_baseline, exponential_smooth_step,
+    extract_pose_candidate, filter_and_deduplicate_candidates, filter_and_deduplicate_poses,
+    frame_observation_to_envelope, infer_pose_origin, normalize_pose_origin,
+    parse_observation_json, parse_sequence_json, parse_tracking_frame_observation_json,
+    parse_tracking_landmark_map_json, pixel, reliable, seconds_to_timestamp_ms,
+    serialize_observation_json, serialize_sequence_json, smooth_series_batch, smooth_series_causal,
+    summarize_intervals, tag_pose_origin, timestamp_ms_to_seconds, torso_axis_alignment,
+    validate_anchors, wrapped, wrapped_i64,
 };
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyValueError;
@@ -850,6 +853,305 @@ impl NativeMetricRegistry {
     }
 }
 
+type NativeEventTuple = (String, f64, f64, f64, Option<f64>, Option<String>);
+type NativeSampleTuple = (
+    f64,
+    String,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    String,
+    String,
+    bool,
+);
+type NativeIntervalSummaryTuple = (f64, f64, f64, f64, f64, f64, f64, usize, f64, f64, f64);
+
+fn event_to_tuple(ev: &TemporalEvent) -> NativeEventTuple {
+    (
+        ev.metric_id.clone(),
+        ev.start_timestamp,
+        ev.confirmed_timestamp,
+        ev.peak_deviation,
+        ev.end_timestamp,
+        ev.end_reason.clone(),
+    )
+}
+
+/// Advance an exponential filter by `dt` seconds with optional angle wrapping in Rust.
+#[pyfunction]
+#[pyo3(signature = (prev, raw, dt, smoothing_seconds, angular=false))]
+fn exponential_smooth_step_py(
+    prev: Option<f64>,
+    raw: f64,
+    dt: f64,
+    smoothing_seconds: f64,
+    angular: bool,
+) -> PyResult<f64> {
+    exponential_smooth_step(prev, raw, dt, smoothing_seconds, angular).map_err(core_err_to_py)
+}
+
+/// Smooth `(timestamp, value)` pairs strictly causally in Rust.
+#[pyfunction]
+#[pyo3(signature = (samples, smoothing_seconds=0.25, max_gap_seconds=0.5, angular=false))]
+fn smooth_series_causal_py(
+    samples: Vec<(f64, Option<f64>)>,
+    smoothing_seconds: f64,
+    max_gap_seconds: f64,
+    angular: bool,
+) -> PyResult<Vec<Option<f64>>> {
+    smooth_series_causal(&samples, smoothing_seconds, max_gap_seconds, angular)
+        .map_err(core_err_to_py)
+}
+
+/// Smooth `(timestamp, value)` pairs bidirectionally (forward-then-backward) per segment in Rust.
+#[pyfunction]
+#[pyo3(signature = (samples, smoothing_seconds=0.25, max_gap_seconds=0.5, angular=false))]
+fn smooth_series_batch_py(
+    samples: Vec<(f64, Option<f64>)>,
+    smoothing_seconds: f64,
+    max_gap_seconds: f64,
+    angular: bool,
+) -> PyResult<Vec<Option<f64>>> {
+    smooth_series_batch(&samples, smoothing_seconds, max_gap_seconds, angular)
+        .map_err(core_err_to_py)
+}
+
+/// Session-scoped native Rust temporal smoother and hysteresis evaluator.
+#[pyclass]
+pub struct NativeTemporalEvaluator {
+    inner: TemporalEvaluator,
+}
+
+#[pymethods]
+impl NativeTemporalEvaluator {
+    #[new]
+    #[pyo3(signature = (
+        metric_id,
+        baseline=0.0,
+        smoothing_seconds=0.25,
+        max_gap_seconds=0.5,
+        entry_duration_seconds=0.7,
+        clear_duration_seconds=0.5,
+        max_events=1000,
+        threshold=None,
+        bounds=None,
+        angular=false,
+        signed_positive_only=false
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        metric_id: &str,
+        baseline: f64,
+        smoothing_seconds: f64,
+        max_gap_seconds: f64,
+        entry_duration_seconds: f64,
+        clear_duration_seconds: f64,
+        max_events: usize,
+        threshold: Option<(f64, f64)>,
+        bounds: Option<(f64, f64)>,
+        angular: bool,
+        signed_positive_only: bool,
+    ) -> PyResult<Self> {
+        let cfg = TemporalConfig {
+            smoothing_seconds,
+            max_gap_seconds,
+            entry_duration_seconds,
+            clear_duration_seconds,
+            max_events,
+        };
+        let th = threshold.map(|(entry, clear)| TemporalThreshold { entry, clear });
+        let inner = TemporalEvaluator::new(
+            metric_id,
+            baseline,
+            cfg,
+            th,
+            bounds,
+            angular,
+            signed_positive_only,
+        )
+        .map_err(core_err_to_py)?;
+        Ok(Self { inner })
+    }
+
+    #[getter]
+    fn metric_id(&self) -> &str {
+        self.inner.metric_id()
+    }
+
+    #[getter]
+    fn smoothed(&self) -> Option<f64> {
+        self.inner.smoothed()
+    }
+
+    #[getter]
+    fn last_timestamp(&self) -> Option<f64> {
+        self.inner.last_timestamp()
+    }
+
+    #[getter]
+    fn active_event(&self) -> Option<NativeEventTuple> {
+        self.inner.active_event().map(event_to_tuple)
+    }
+
+    #[getter]
+    fn events(&self) -> Vec<NativeEventTuple> {
+        self.inner.events().iter().map(event_to_tuple).collect()
+    }
+
+    #[pyo3(signature = (reason, reset_filter=false))]
+    fn close(&mut self, reason: &str, reset_filter: bool) {
+        self.inner.close(reason, reset_filter);
+    }
+
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+
+    fn update(&mut self, timestamp: f64, raw: Option<f64>) -> PyResult<NativeSampleTuple> {
+        let s = self.inner.update(timestamp, raw).map_err(core_err_to_py)?;
+        Ok((
+            s.timestamp,
+            s.metric_id,
+            s.raw,
+            s.smoothed,
+            s.delta,
+            s.state.as_str().to_owned(),
+            s.semantics.as_str().to_owned(),
+            s.gap_reset,
+        ))
+    }
+}
+
+/// Estimate robust median + MAD baseline over a finite time window in Rust.
+#[pyfunction]
+#[pyo3(signature = (
+    metric_id,
+    samples,
+    start_timestamp,
+    window_duration_seconds=3.0,
+    min_valid_duration_seconds=2.0,
+    min_samples=10,
+    max_gap_seconds=0.5,
+    max_mad=None,
+    angular=false
+))]
+#[allow(clippy::too_many_arguments)]
+fn estimate_baseline_py(
+    metric_id: &str,
+    samples: Vec<(f64, Option<f64>)>,
+    start_timestamp: f64,
+    window_duration_seconds: f64,
+    min_valid_duration_seconds: f64,
+    min_samples: usize,
+    max_gap_seconds: f64,
+    max_mad: Option<f64>,
+    angular: bool,
+) -> PyResult<(String, f64, f64, f64, f64, usize, bool)> {
+    let cfg = BaselineConfig {
+        window_duration_seconds,
+        min_valid_duration_seconds,
+        min_samples,
+        max_gap_seconds,
+        max_mad,
+        angular,
+    };
+    let est =
+        estimate_baseline(metric_id, &samples, start_timestamp, &cfg).map_err(core_err_to_py)?;
+    Ok((
+        est.metric_id,
+        est.baseline,
+        est.mad,
+        est.valid_duration,
+        est.valid_coverage,
+        est.sample_count,
+        est.angular,
+    ))
+}
+
+/// Summarize quantile bounds and reliable coverage across non-overlapping intervals in Rust.
+#[pyfunction]
+#[pyo3(signature = (
+    samples,
+    intervals,
+    max_gap_seconds,
+    lower=None,
+    upper=None,
+    lower_percentile=10.0,
+    upper_percentile=90.0,
+    min_usable_samples=2
+))]
+#[allow(clippy::too_many_arguments)]
+fn summarize_intervals_py(
+    samples: Vec<(f64, Option<f64>)>,
+    intervals: Vec<(f64, f64)>,
+    max_gap_seconds: f64,
+    lower: Option<f64>,
+    upper: Option<f64>,
+    lower_percentile: f64,
+    upper_percentile: f64,
+    min_usable_samples: i64,
+) -> PyResult<NativeIntervalSummaryTuple> {
+    let ivs: Vec<TimeInterval> = intervals
+        .into_iter()
+        .map(|(start, end)| TimeInterval { start, end })
+        .collect();
+    let sum = summarize_intervals(
+        &samples,
+        &ivs,
+        max_gap_seconds,
+        lower,
+        upper,
+        lower_percentile,
+        upper_percentile,
+        min_usable_samples,
+    )
+    .map_err(core_err_to_py)?;
+    Ok((
+        sum.median,
+        sum.lower_quantile,
+        sum.upper_quantile,
+        sum.lower,
+        sum.upper,
+        sum.valid_duration,
+        sum.selected_duration,
+        sum.sample_count,
+        sum.inside_fraction,
+        sum.minimum_time,
+        sum.maximum_time,
+    ))
+}
+
+/// Verify repeated change and return exceed within-hold variation across 4 holds in Rust.
+#[pyfunction]
+#[pyo3(signature = (
+    samples,
+    holds,
+    max_gap_seconds,
+    min_hold_valid_duration=0.5,
+    min_hold_valid_fraction=0.6
+))]
+fn check_repeatability_py(
+    samples: Vec<(f64, Option<f64>)>,
+    holds: Vec<(f64, f64)>,
+    max_gap_seconds: f64,
+    min_hold_valid_duration: f64,
+    min_hold_valid_fraction: f64,
+) -> PyResult<(bool, String, Vec<f64>, Option<f64>)> {
+    let ivs: Vec<TimeInterval> = holds
+        .into_iter()
+        .map(|(start, end)| TimeInterval { start, end })
+        .collect();
+    let res = check_repeatability(
+        &samples,
+        &ivs,
+        max_gap_seconds,
+        min_hold_valid_duration,
+        min_hold_valid_fraction,
+    )
+    .map_err(core_err_to_py)?;
+    Ok((res.passed, res.reason, res.medians, res.noise))
+}
+
 /// Return diagnostic metadata about the loaded Rust native extension.
 #[pyfunction]
 fn backend_info() -> (&'static str, &'static str, &'static str) {
@@ -864,6 +1166,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeLandmark>()?;
     m.add_class::<NativeSessionTracker>()?;
     m.add_class::<NativeMetricRegistry>()?;
+    m.add_class::<NativeTemporalEvaluator>()?;
     m.add_function(wrap_pyfunction!(pixel_xy, m)?)?;
     m.add_function(wrap_pyfunction!(wrapped_deg, m)?)?;
     m.add_function(wrap_pyfunction!(reliable_landmark, m)?)?;
@@ -885,6 +1188,12 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(are_near_duplicate_candidates_json, m)?)?;
     m.add_function(wrap_pyfunction!(filter_and_deduplicate_candidates_json, m)?)?;
     m.add_function(wrap_pyfunction!(filter_and_deduplicate_poses_json, m)?)?;
+    m.add_function(wrap_pyfunction!(exponential_smooth_step_py, m)?)?;
+    m.add_function(wrap_pyfunction!(smooth_series_causal_py, m)?)?;
+    m.add_function(wrap_pyfunction!(smooth_series_batch_py, m)?)?;
+    m.add_function(wrap_pyfunction!(estimate_baseline_py, m)?)?;
+    m.add_function(wrap_pyfunction!(summarize_intervals_py, m)?)?;
+    m.add_function(wrap_pyfunction!(check_repeatability_py, m)?)?;
     m.add_function(wrap_pyfunction!(backend_info, m)?)?;
     Ok(())
 }
