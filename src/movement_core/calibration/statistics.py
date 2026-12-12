@@ -19,35 +19,66 @@ from .models import (
 _NATIVE = load_native()
 
 
-def _coerce_samples(
+def _validate_monotonic_timestamps(
     samples: Sequence[tuple[float, float | None]],
-    *,
-    strict_finite_timestamps: bool = True,
-) -> list[tuple[float, float | None]]:
-    out: list[tuple[float, float | None]] = []
-    for idx, (ts, val) in enumerate(samples):
-        if strict_finite_timestamps:
-            fts = _require_finite_float(ts, f"samples[{idx}][0]")
-        elif isinstance(ts, bool) or not isinstance(ts, int | float):
-            raise TypeError(f"samples[{idx}][0] must be a finite float")
-        else:
-            fts = float(ts)
-        if val is None or isinstance(val, bool):
-            fval = None
-        else:
-            raw_f = float(val)
-            fval = raw_f if math.isfinite(raw_f) else None
-        out.append((fts, fval))
-    return out
+) -> list[float]:
+    timestamps: list[float] = []
+    prev_t: float | None = None
+    for idx, (ts, _val) in enumerate(samples):
+        fts = _require_finite_float(ts, f"samples[{idx}][0]")
+        if prev_t is not None and fts <= prev_t:
+            raise ValueError("Sample timestamps must be finite and strictly increasing")
+        prev_t = fts
+        timestamps.append(fts)
+    return timestamps
 
 
-def _coerce_intervals(intervals: Sequence[TimeInterval]) -> list[tuple[float, float]]:
-    out: list[tuple[float, float]] = []
+def _coerce_optional_float(val: float | None) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    raw_f = float(val)
+    return raw_f if math.isfinite(raw_f) else None
+
+
+def _require_raw_float_or_none(value: float | None, name: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise TypeError(f"{name} must be a finite float")
+    return float(value)
+
+
+def _prepare_disjoint_intervals(
+    intervals: Sequence[TimeInterval],
+) -> list[tuple[float, float]]:
+    if not intervals:
+        raise ValueError("At least one interval is required")
+    raw: list[tuple[float, float]] = []
     for iv in intervals:
         if not isinstance(iv, TimeInterval):
             raise TypeError("intervals entries must be TimeInterval instances")
-        out.append((float(iv.start), float(iv.end)))
-    return out
+        start = _require_finite_float(iv.start, "TimeInterval.start")
+        end = _require_finite_float(iv.end, "TimeInterval.end")
+        if start >= end:
+            raise ValueError("TimeInterval.start must be strictly less than TimeInterval.end")
+        raw.append((start, end))
+    ordered = sorted(raw, key=lambda item: item[0])
+    for idx in range(1, len(ordered)):
+        if ordered[idx - 1][1] > ordered[idx][0]:
+            raise ValueError("Example intervals must not overlap")
+    return ordered
+
+
+def _select_samples_in_intervals(
+    samples: Sequence[tuple[float, float | None]],
+    timestamps: Sequence[float],
+    intervals: Sequence[tuple[float, float]],
+) -> list[tuple[float, float | None]]:
+    return [
+        (ts, _coerce_optional_float(samples[idx][1]))
+        for idx, ts in enumerate(timestamps)
+        if any(start <= ts < end for start, end in intervals)
+    ]
 
 
 def estimate_baseline(
@@ -64,11 +95,17 @@ def estimate_baseline(
     if not isinstance(cfg, BaselineConfig):
         raise TypeError("config must be a BaselineConfig or None")
     start = _require_finite_float(start_timestamp, "start_timestamp")
-    clean = _coerce_samples(samples)
-    eff_min_samples = min(cfg.min_samples, len(clean) + 1)
+    timestamps = _validate_monotonic_timestamps(samples)
+    end = start + float(cfg.window_duration_seconds)
+    window: list[tuple[float, float | None]] = [
+        (ts, _coerce_optional_float(samples[idx][1]))
+        for idx, ts in enumerate(timestamps)
+        if start <= ts <= end
+    ]
+    eff_min_samples = max(0, min(cfg.min_samples, len(window) + 1))
     res = _NATIVE.estimate_baseline_py(
         metric_id,
-        clean,
+        window,
         start,
         float(cfg.window_duration_seconds),
         float(cfg.min_valid_duration_seconds),
@@ -101,18 +138,23 @@ def summarize_intervals(
 ) -> IntervalSummary:
     """Summarize quantile bounds and reliable coverage across non-overlapping intervals via Rust."""
     max_gap = _require_finite_float(max_gap_seconds, "max_gap_seconds")
+    if max_gap <= 0.0:
+        raise ValueError("Maximum tracking gap must be finite and positive")
     lo_pct = _require_finite_float(lower_percentile, "lower_percentile")
     hi_pct = _require_finite_float(upper_percentile, "upper_percentile")
+    if not (0.0 <= lo_pct < hi_pct <= 100.0):
+        raise ValueError("Suggested percentiles must satisfy 0 <= lower < upper <= 100")
     if isinstance(min_usable_samples, bool) or not isinstance(min_usable_samples, int):
         raise TypeError("min_usable_samples must be an int")
-    clean = _coerce_samples(samples)
-    ivs = _coerce_intervals(intervals)
-    eff_min_usable = min(min_usable_samples, len(clean) + 1)
-    lo = None if lower is None else _require_finite_float(lower, "lower")
-    hi = None if upper is None else _require_finite_float(upper, "upper")
+    lo = _require_raw_float_or_none(lower, "lower")
+    hi = _require_raw_float_or_none(upper, "upper")
+    timestamps = _validate_monotonic_timestamps(samples)
+    ordered = _prepare_disjoint_intervals(intervals)
+    selected = _select_samples_in_intervals(samples, timestamps, ordered)
+    eff_min_usable = max(2, min(min_usable_samples, len(selected) + 1))
     res = _NATIVE.summarize_intervals_py(
-        clean,
-        ivs,
+        selected,
+        ordered,
         max_gap,
         lo,
         hi,
@@ -152,15 +194,28 @@ def check_repeatability(
     min_frac = _require_finite_float(min_hold_valid_fraction, "min_hold_valid_fraction")
     if isinstance(max_gap_seconds, bool) or not isinstance(max_gap_seconds, int | float):
         raise TypeError("max_gap_seconds must be a finite float")
-    clean = _coerce_samples(samples, strict_finite_timestamps=False)
-    ivs = _coerce_intervals(holds)
-    passed, reason, medians, noise = _NATIVE.check_repeatability_py(
-        clean,
-        ivs,
-        float(max_gap_seconds),
-        min_dur,
-        min_frac,
-    )
+    for iv in holds:
+        if not isinstance(iv, TimeInterval):
+            raise TypeError("holds entries must be TimeInterval instances")
+    try:
+        timestamps = _validate_monotonic_timestamps(samples)
+        ivs = [
+            (
+                _require_finite_float(iv.start, "TimeInterval.start"),
+                _require_finite_float(iv.end, "TimeInterval.end"),
+            )
+            for iv in holds
+        ]
+        selected = _select_samples_in_intervals(samples, timestamps, ivs)
+        passed, reason, medians, noise = _NATIVE.check_repeatability_py(
+            selected,
+            ivs,
+            float(max_gap_seconds),
+            min_dur,
+            min_frac,
+        )
+    except ValueError as error:
+        return RepeatabilityResult(False, str(error))
     return RepeatabilityResult(
         passed=bool(passed),
         reason=str(reason),

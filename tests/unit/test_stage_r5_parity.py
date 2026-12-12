@@ -156,3 +156,122 @@ def test_stage_r5_calibration_numpy_quantile_parity_and_boundaries() -> None:
 
     # Exact float parity check on exponential_smooth_step edge input.
     assert exponential_smooth_step(None, 5.0, 0.1, 0.2) == 5.0
+
+
+def test_stage_r5_calibration_qa_regressions() -> None:
+    # P1-01: extreme finite floats avoid subtraction/addition overflow to NaN/inf.
+    extreme_cfg = BaselineConfig(
+        window_duration_seconds=1.0,
+        min_valid_duration_seconds=0.4,
+        min_samples=2,
+        max_gap_seconds=0.6,
+        max_mad=None,
+    )
+    opp_est = estimate_baseline(
+        "extreme",
+        [(0.0, -1e308), (0.5, 1e308)],
+        start_timestamp=0.0,
+        config=extreme_cfg,
+    )
+    assert opp_est.baseline == 0.0
+    assert opp_est.mad == 1e308
+
+    same_est = estimate_baseline(
+        "same_extreme",
+        [(0.0, 1e308), (0.5, 1e308)],
+        start_timestamp=0.0,
+        config=extreme_cfg,
+    )
+    assert same_est.baseline == 1e308
+    assert same_est.mad == 0.0
+
+    opp_sum = summarize_intervals(
+        [(0.0, -1e308), (0.5, 1e308)],
+        [TimeInterval(0.0, 1.0)],
+        max_gap_seconds=0.6,
+    )
+    assert opp_sum.median == 0.0
+    assert math.isfinite(opp_sum.lower_quantile)
+    assert math.isfinite(opp_sum.upper_quantile)
+
+    # P2-01: huge negative min_usable_samples clamps to 2 cleanly without OverflowError.
+    short_ok = summarize_intervals(
+        [(0.0, 1.0), (0.2, 2.0)],
+        [TimeInterval(0.0, 0.5)],
+        max_gap_seconds=0.5,
+        min_usable_samples=-(10**40),
+    )
+    assert short_ok.sample_count == 2
+    with pytest.raises(ValueError, match="Not enough reliable samples"):
+        summarize_intervals(
+            [(0.0, 1.0), (0.2, None)],
+            [TimeInterval(0.0, 0.5)],
+            max_gap_seconds=0.5,
+            min_usable_samples=-(10**40),
+        )
+
+    # P2-02: check_repeatability turns in-hold ValueError coercion failures into failed result.
+    holds = [
+        TimeInterval(0.0, 1.0),
+        TimeInterval(1.0, 2.0),
+        TimeInterval(2.0, 3.0),
+        TimeInterval(3.0, 4.0),
+    ]
+    bad_val = check_repeatability(
+        [(0.0, "bad"), (0.5, 1.0)],  # type: ignore[list-item]
+        holds,
+        max_gap_seconds=1.0,
+    )
+    assert bad_val.passed is False
+    assert "could not convert string to float" in bad_val.reason
+    with pytest.raises(TypeError):
+        check_repeatability(
+            [(0.0, object())],  # type: ignore[list-item]
+            holds,
+            max_gap_seconds=1.0,
+        )
+
+    # P2-03: lazy value coercion skips samples outside the selected window/intervals.
+    out_of_window_bad: list[tuple[float, object]] = [
+        (-1.0, "bad"),
+        (0.0, 1.0),
+        (0.2, 1.0),
+        (0.4, 1.0),
+        (0.6, 1.0),
+        (0.8, 1.0),
+        (5.0, 10**400),
+    ]
+    est_lazy = estimate_baseline(
+        "m",
+        out_of_window_bad,  # type: ignore[arg-type]
+        start_timestamp=0.0,
+        config=BaselineConfig(
+            window_duration_seconds=1.0,
+            min_valid_duration_seconds=0.5,
+            min_samples=3,
+            max_gap_seconds=0.5,
+        ),
+    )
+    assert est_lazy.baseline == 1.0
+
+    sum_lazy = summarize_intervals(
+        out_of_window_bad,  # type: ignore[arg-type]
+        [TimeInterval(0.0, 1.0)],
+        max_gap_seconds=0.5,
+    )
+    assert sum_lazy.median == 1.0
+
+    rep_samples: list[tuple[float, object]] = [(-1.0, "bad"), (5.0, 10**400)]
+    for hold_idx in range(4):
+        for step in range(4):
+            t = hold_idx + step * 0.25
+            val = 0.0 if hold_idx in (0, 2) else 10.0
+            rep_samples.insert(-1, (t, val))
+    rep_lazy = check_repeatability(
+        rep_samples,  # type: ignore[arg-type]
+        holds,
+        max_gap_seconds=0.5,
+        min_hold_valid_duration=0.5,
+        min_hold_valid_fraction=0.6,
+    )
+    assert rep_lazy.passed is True

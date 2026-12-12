@@ -175,28 +175,66 @@ fn validate_monotonic_samples(samples: &[(f64, Option<f64>)]) -> Result<(), Core
 }
 
 /// Exact NumPy `method="linear"` quantile over a pre-sorted finite non-empty slice (`0.0 <= q <= 1.0`).
-#[must_use]
-pub fn linear_quantile(sorted: &[f64], q: f64) -> f64 {
-    debug_assert!(!sorted.is_empty());
+///
+/// Uses NumPy's `_lerp` upper/lower branches when `b - a` is finite and falls back to a convex
+/// combination when `b - a` overflows (e.g., opposite-sign `±1e308` inputs).
+pub fn linear_quantile(sorted: &[f64], q: f64) -> Result<f64, CoreError> {
+    if sorted.is_empty() {
+        return Err(CoreError::ContractValidation(
+            "sorted quantile slice must be non-empty".to_owned(),
+        ));
+    }
+    if !q.is_finite() || !(0.0..=1.0).contains(&q) {
+        return Err(CoreError::ContractValidation(
+            "quantile q must be finite and in [0.0, 1.0]".to_owned(),
+        ));
+    }
     let n = sorted.len();
     if n == 1 {
-        return sorted[0];
+        return Ok(sorted[0]);
     }
     let pos = q * ((n - 1) as f64);
     let lo = (pos.floor() as usize).min(n - 1);
     let hi = (pos.ceil() as usize).min(n - 1);
     if lo == hi {
-        sorted[lo]
+        return Ok(sorted[lo]);
+    }
+    let a = sorted[lo];
+    let b = sorted[hi];
+    let frac = pos - (lo as f64);
+    let diff = b - a;
+    if diff.is_finite() {
+        if frac < 0.5 {
+            Ok(a + diff * frac)
+        } else {
+            Ok(b - diff * (1.0 - frac))
+        }
     } else {
-        let frac = pos - (lo as f64);
-        sorted[lo] + frac * (sorted[hi] - sorted[lo])
+        Ok((1.0 - frac) * a + frac * b)
     }
 }
 
-fn median_f64(values: &[f64]) -> f64 {
+fn median_f64(values: &[f64]) -> Result<f64, CoreError> {
+    if values.is_empty() {
+        return Err(CoreError::ContractValidation(
+            "median requires at least one value".to_owned(),
+        ));
+    }
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
-    linear_quantile(&sorted, 0.5)
+    let n = sorted.len();
+    if n % 2 == 1 {
+        Ok(sorted[n / 2])
+    } else {
+        let a = sorted[n / 2 - 1];
+        let b = sorted[n / 2];
+        let sum = a + b;
+        if sum.is_finite() {
+            Ok(0.5 * sum)
+        } else {
+            Ok(0.5 * a + 0.5 * b)
+        }
+    }
 }
 
 /// Estimate a robust median + MAD baseline over a finite time window.
@@ -256,9 +294,9 @@ pub fn estimate_baseline(
             *v = anchor + wrapped(*v - anchor);
         }
     }
-    let med = median_f64(&values);
+    let med = median_f64(&values)?;
     let deviations: Vec<f64> = values.iter().map(|v| (v - med).abs()).collect();
-    let mad = median_f64(&deviations);
+    let mad = median_f64(&deviations)?;
     let baseline = if config.angular { wrapped(med) } else { med };
     if let Some(max_mad) = config.max_mad {
         if mad > max_mad {
@@ -348,9 +386,9 @@ pub fn summarize_intervals(
     let mut raw_values: Vec<f64> = valid.iter().map(|&(_, v)| v).collect();
     let mut sorted_values = raw_values.clone();
     sorted_values.sort_by(f64::total_cmp);
-    let p_lo = linear_quantile(&sorted_values, lo_pct / 100.0);
-    let median = linear_quantile(&sorted_values, 0.5);
-    let p_hi = linear_quantile(&sorted_values, hi_pct / 100.0);
+    let p_lo = linear_quantile(&sorted_values, lo_pct / 100.0)?;
+    let median = linear_quantile(&sorted_values, 0.5)?;
+    let p_hi = linear_quantile(&sorted_values, hi_pct / 100.0)?;
 
     let lo = match lower {
         None => p_lo,
@@ -635,5 +673,47 @@ mod tests {
         let bad_rep = check_repeatability(&bad_samples, &holds, 0.5, 0.5, 0.6).unwrap();
         assert!(!bad_rep.passed);
         assert!(bad_rep.reason.contains("Return to neutral"));
+    }
+
+    #[test]
+    fn linear_quantile_and_median_handle_errors_and_extreme_values() {
+        assert!(linear_quantile(&[], 0.5).is_err());
+        assert!(linear_quantile(&[1.0], f64::NAN).is_err());
+        assert!(linear_quantile(&[1.0], -0.01).is_err());
+        assert!(linear_quantile(&[1.0], 1.01).is_err());
+
+        let q_opp = linear_quantile(&[-1e308, 1e308], 0.5).unwrap();
+        assert!(q_opp.is_finite() && q_opp.abs() < 1e292);
+        let q_opp_quarter = linear_quantile(&[-1e308, 1e308], 0.25).unwrap();
+        assert!(q_opp_quarter.is_finite() && (q_opp_quarter + 0.5e308).abs() < 1e293);
+        let q_same = linear_quantile(&[1e308, 1e308], 0.5).unwrap();
+        assert_eq!(q_same, 1e308);
+
+        assert!(median_f64(&[]).is_err());
+        assert_eq!(median_f64(&[1e308, 1e308]).unwrap(), 1e308);
+        assert_eq!(median_f64(&[-1e308, 1e308]).unwrap(), 0.0);
+
+        let extreme_samples = [(0.0, Some(-1e308)), (0.5, Some(1e308))];
+        let cfg = BaselineConfig {
+            window_duration_seconds: 1.0,
+            min_valid_duration_seconds: 0.4,
+            min_samples: 2,
+            max_gap_seconds: 0.6,
+            max_mad: None,
+            angular: false,
+        };
+        let est = estimate_baseline("extreme", &extreme_samples, 0.0, &cfg).unwrap();
+        assert_eq!(est.baseline, 0.0);
+        assert_eq!(est.mad, 1e308);
+
+        let iv = [TimeInterval {
+            start: 0.0,
+            end: 1.0,
+        }];
+        let summary =
+            summarize_intervals(&extreme_samples, &iv, 0.6, None, None, 10.0, 90.0, 2).unwrap();
+        assert_eq!(summary.median, 0.0);
+        assert!(summary.lower_quantile.is_finite());
+        assert!(summary.upper_quantile.is_finite());
     }
 }

@@ -14,9 +14,9 @@
 
 1. **Pure Rust Core Temporal Engine (`crates/movement-core/src/temporal.rs`):**
    - Implements `TemporalState`, `TemporalSemantics`, `TemporalThreshold`, `TemporalConfig`, `TemporalEvent`, `TemporalSample`, `exponential_smooth_step`, `smooth_series_causal`, `smooth_series_batch`, and session-scoped `TemporalEvaluator`.
-   - Preserves gap segmentation (`max_gap_seconds`), angular wrap-around across the `±180°` seam via `geometry::wrapped`, bidirectional causal vs batch smoothing, circular and linear bounds hysteresis, `1e-9` duration tolerance, bounded `VecDeque` event eviction (`max_events`, lazily grown without upfront capacity allocation), and atomic rejection of non-increasing timestamps.
+   - Preserves gap segmentation (`max_gap_seconds`), angular wrap-around across the `±180°` seam via `geometry::wrapped`, bidirectional causal vs batch smoothing, circular and linear bounds hysteresis, `1e-9` duration tolerance, bounded `VecDeque` event eviction (`max_events`, lazily grown without upfront capacity allocation; unbounded Python ints above `i64::MAX` are clamped at the wrapper boundary to `(1 << 63) - 1`), and atomic rejection of non-increasing timestamps.
 2. **Pure Rust Core Calibration Engine (`crates/movement-core/src/calibration.rs`):**
-   - Implements `TimeInterval`, `BaselineConfig`, `BaselineEstimate`, `IntervalSummary`, `RepeatabilityResult`, `linear_quantile` (exact `numpy.quantile(..., method="linear")` formula), `estimate_baseline` (linear and angular unwrapping, median + MAD dispersion, coverage gate), `summarize_intervals` (non-overlapping interval validation, quantiles, first-occurrence tie breaking for `minimum_time`/`maximum_time`), and `check_repeatability` (four-hold signal-vs-noise and return-to-neutral gate).
+   - Implements `TimeInterval`, `BaselineConfig`, `BaselineEstimate`, `IntervalSummary`, `RepeatabilityResult`, `linear_quantile` (exact `numpy.quantile(..., method="linear")` formula with overflow-safe convex fallback on extreme `±1e308` inputs where `b - a` is non-finite), `estimate_baseline` (linear and angular unwrapping, overflow-safe median + MAD dispersion, coverage gate), `summarize_intervals` (non-overlapping interval validation, quantiles, first-occurrence tie breaking for `minimum_time`/`maximum_time`), and `check_repeatability` (four-hold signal-vs-noise and return-to-neutral gate).
    - Both modules preserve `#![forbid(unsafe_code)]`, MSRV `1.85` compatibility (zero let-chains), `serde` + `thiserror` only (zero `pyo3`/NumPy/network/fs deps), and `wasm32-unknown-unknown` compilation.
 3. **Typed PyO3 Bindings & Thin Python Facades (`crates/movement-core-python/src/lib.rs`, `src/movement_core/temporal/filters.py`, `src/movement_core/calibration/statistics.py`):**
    - Exposes direct typed bindings (`NativeTemporalEvaluator`, `exponential_smooth_step_py`, `smooth_series_causal_py`, `smooth_series_batch_py`, `estimate_baseline_py`, `summarize_intervals_py`, `check_repeatability_py`) with zero JSON serialization overhead.
@@ -30,13 +30,13 @@
 |---|---|---|---|
 | Rust formatting | `cargo fmt --all -- --check` | `0` | `PASSED` |
 | Pure crate Clippy | `cargo clippy -p movement-core --all-targets --locked -- -D warnings` | `0` | `PASSED` (zero warnings) |
-| Pure crate unit tests | `cargo test -p movement-core --locked` | `0` | `PASSED` (`21 passed; 0 failed`) |
+| Pure crate unit tests | `cargo test -p movement-core --locked` | `0` | `PASSED` (`22 passed; 0 failed`) |
 | WASM compile guard | `cargo check -p movement-core --target wasm32-unknown-unknown --locked` | `0` | `PASSED` (zero warnings) |
 | Pure crate dep tree | `cargo tree -p movement-core --locked` | `0` | `PASSED` (`serde`, `serde_json`, `thiserror`; zero `pyo3`) |
 | Native wheel develop | `uv run --no-sync maturin develop --release --locked` | `0` | `PASSED` |
 | Python lint | `uv run --no-sync ruff check src tests` | `0` | `PASSED` (`All checks passed!`) |
 | Python typecheck | `uv run --no-sync mypy src tests/unit/test_native_spike.py tests/unit/test_stage_r2_parity.py tests/unit/test_stage_r3_parity.py tests/unit/test_stage_r4_parity.py tests/unit/test_stage_r5_parity.py` | `0` | `PASSED` (`no issues found in 42 source files`) |
-| Python unit & parity suite | `uv run --no-sync pytest -q` | `0` | `PASSED` (`177 passed`, covering `test_temporal.py`, `test_calibration.py`, `test_pipelines.py`, `test_library_only.py`, and `test_stage_r5_parity.py`) |
+| Python unit & parity suite | `uv run --no-sync pytest -q` | `0` | `PASSED` (`178 passed`, covering `test_temporal.py`, `test_calibration.py`, `test_pipelines.py`, `test_library_only.py`, and `test_stage_r5_parity.py`) |
 
 ---
 
@@ -54,19 +54,21 @@ pull_requests: []
 tests_run:
   - "cargo fmt --all -- --check (exit 0)"
   - "cargo clippy -p movement-core --all-targets --locked -- -D warnings (exit 0)"
-  - "cargo test -p movement-core --locked (exit 0, 21 passed)"
+  - "cargo test -p movement-core --locked (exit 0, 22 passed)"
   - "cargo check -p movement-core --target wasm32-unknown-unknown --locked (exit 0)"
   - "cargo tree -p movement-core --locked (exit 0, zero pyo3)"
   - "uv run --no-sync maturin develop --release --locked (exit 0)"
   - "uv run --no-sync ruff check src tests (exit 0)"
   - "uv run --no-sync mypy src tests/unit/test_native_spike.py tests/unit/test_stage_r2_parity.py tests/unit/test_stage_r3_parity.py tests/unit/test_stage_r4_parity.py tests/unit/test_stage_r5_parity.py (exit 0, 42 files)"
-  - "uv run --no-sync pytest -q (exit 0, 177 passed)"
+  - "uv run --no-sync pytest -q (exit 0, 178 passed)"
 tests_passed:
   - "All Rust pure-crate, WASM compile, Python lint/type, Stage 9A temporal/calibration, pipeline, and Stage R5 1e-12 NumPy quantile/boundary parity tests"
 tests_failed_or_skipped:
   - "Workspace-wide clippy: NOT RUN locally (requires standalone Python discovery for pyo3); pure-crate clippy passed"
   - "macOS arm64 and Linux x86_64 wheel builds: NOT RUN locally (covered by GitHub Actions matrix on PR)"
-parity_differences: []
+parity_differences:
+  - "TemporalConfig.max_events above i64::MAX is clamped to (1 << 63) - 1 at the Python wrapper boundary instead of overflowing PyO3 integer conversion."
+  - "calibration::linear_quantile and median_f64 use an overflow-safe convex fallback when extreme finite endpoints (±1e308) would otherwise overflow b - a or a + b."
 artifacts_and_hashes:
   - "crates/movement-core/src/temporal.rs"
   - "crates/movement-core/src/calibration.rs"
