@@ -21,17 +21,36 @@ from .models import (
 _NATIVE = load_native()
 
 
-def _coerce_samples(samples: Sequence[tuple[float, float | None]]) -> list[tuple[float, float | None]]:
-    out: list[tuple[float, float | None]] = []
-    for idx, (ts, val) in enumerate(samples):
+def _prepare_series(
+    samples: Sequence[tuple[float, float | None]],
+    *,
+    smoothing_seconds: float,
+    max_gap_seconds: float,
+) -> tuple[list[tuple[float, float | None]], float, float]:
+    fsmooth = _require_finite_float(smoothing_seconds, "smoothing_seconds")
+    fmax_gap = _require_finite_float(max_gap_seconds, "max_gap_seconds")
+    if fsmooth <= 0.0:
+        raise ValueError("smoothing_seconds must be > 0")
+    if fmax_gap <= 0.0:
+        raise ValueError("max_gap_seconds must be > 0")
+    timestamps: list[float] = []
+    prev_t: float | None = None
+    for idx, (ts, _val) in enumerate(samples):
         fts = _require_finite_float(ts, f"samples[{idx}][0]")
+        if prev_t is not None and fts <= prev_t:
+            raise ValueError("Sample timestamps must be finite and strictly increasing")
+        prev_t = fts
+        timestamps.append(fts)
+    clean: list[tuple[float, float | None]] = []
+    for idx, fts in enumerate(timestamps):
+        val = samples[idx][1]
         if val is None or isinstance(val, bool):
             fval = None
         else:
             raw_f = float(val)
             fval = raw_f if math.isfinite(raw_f) else None
-        out.append((fts, fval))
-    return out
+        clean.append((fts, fval))
+    return clean, fsmooth, fmax_gap
 
 
 def exponential_smooth_step(
@@ -46,6 +65,10 @@ def exponential_smooth_step(
     fraw = _require_finite_float(raw, "raw")
     fdt = _require_finite_float(dt, "dt")
     fsmooth = _require_finite_float(smoothing_seconds, "smoothing_seconds")
+    if fdt <= 0.0:
+        raise ValueError("dt must be > 0")
+    if fsmooth <= 0.0:
+        raise ValueError("smoothing_seconds must be > 0")
     fprev = None if prev is None else _require_finite_float(prev, "prev")
     return float(
         _NATIVE.exponential_smooth_step_py(fprev, fraw, fdt, fsmooth, bool(angular))
@@ -60,9 +83,11 @@ def smooth_series_causal(
     angular: bool = False,
 ) -> list[float | None]:
     """Smooth ``(timestamp, value)`` strictly causally via Rust, resetting after ``max_gap_seconds``."""
-    fsmooth = _require_finite_float(smoothing_seconds, "smoothing_seconds")
-    fmax_gap = _require_finite_float(max_gap_seconds, "max_gap_seconds")
-    clean = _coerce_samples(samples)
+    clean, fsmooth, fmax_gap = _prepare_series(
+        samples,
+        smoothing_seconds=smoothing_seconds,
+        max_gap_seconds=max_gap_seconds,
+    )
     return list(_NATIVE.smooth_series_causal_py(clean, fsmooth, fmax_gap, bool(angular)))
 
 
@@ -74,9 +99,11 @@ def smooth_series_batch(
     angular: bool = False,
 ) -> list[float | None]:
     """Bidirectional (forward-then-backward) exponential smoothing per contiguous segment via Rust."""
-    fsmooth = _require_finite_float(smoothing_seconds, "smoothing_seconds")
-    fmax_gap = _require_finite_float(max_gap_seconds, "max_gap_seconds")
-    clean = _coerce_samples(samples)
+    clean, fsmooth, fmax_gap = _prepare_series(
+        samples,
+        smoothing_seconds=smoothing_seconds,
+        max_gap_seconds=max_gap_seconds,
+    )
     return list(_NATIVE.smooth_series_batch_py(clean, fsmooth, fmax_gap, bool(angular)))
 
 
@@ -174,6 +201,9 @@ class TemporalEvaluator:
     def update(self, timestamp: float, raw: float | None) -> TemporalSample:
         """Process one timestamped observation strictly causally via Rust."""
         ts = _require_finite_float(timestamp, "timestamp")
+        last_ts = self.last_timestamp
+        if last_ts is not None and ts <= last_ts:
+            raise ValueError("Observation timestamps must be finite and strictly increasing")
         if raw is None or isinstance(raw, bool):
             clean_raw = None
         else:

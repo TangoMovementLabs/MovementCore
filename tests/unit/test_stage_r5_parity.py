@@ -301,3 +301,39 @@ def test_stage_r5_calibration_qa_regressions() -> None:
             max_gap_seconds=0.5,
             lower=True,
         )
+
+    # P2-04: temporal timestamp/param precedence runs before coercing raw values.
+    with pytest.raises(ValueError, match="Sample timestamps must be finite and strictly increasing"):
+        smooth_series_causal([(0.0, 1.0), (0.0, 10**400)])
+    with pytest.raises(ValueError, match="Sample timestamps must be finite and strictly increasing"):
+        smooth_series_batch([(0.0, 1.0), (0.0, 10**400)])
+    ev = TemporalEvaluator("m")
+    ev.update(1.0, 2.0)
+    with pytest.raises(
+        ValueError,
+        match="Observation timestamps must be finite and strictly increasing",
+    ):
+        ev.update(1.0, 10**400)
+    with pytest.raises(ValueError, match="dt must be > 0"):
+        exponential_smooth_step(True, 1.0, -1.0, 0.2)
+
+    # P2-05: lower finiteness is checked before upper type once samples are sufficient.
+    with pytest.raises(ValueError, match="lower must be finite"):
+        summarize_intervals(
+            [(0.0, 1.0), (0.2, 2.0)],
+            [TimeInterval(0.0, 1.0)],
+            max_gap_seconds=0.5,
+            lower=float("nan"),
+            upper=True,
+        )
+
+    # P3-03: baseline rejection diagnostic preserves configured min_samples (even huge ints).
+    with pytest.raises(ValueError, match=r"need 2\.0s and 10$"):
+        estimate_baseline("m", [], start_timestamp=0.0)
+    with pytest.raises(ValueError, match=rf"need 2\.0s and {10**40}$"):
+        estimate_baseline(
+            "m",
+            [(0.0, 1.0)],
+            start_timestamp=0.0,
+            config=BaselineConfig(min_samples=10**40),
+        )

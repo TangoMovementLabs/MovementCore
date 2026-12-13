@@ -40,14 +40,6 @@ def _coerce_optional_float(val: float | None) -> float | None:
     return raw_f if math.isfinite(raw_f) else None
 
 
-def _require_raw_float_or_none(value: float | None, name: str) -> float | None:
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        raise TypeError(f"{name} must be a finite float")
-    return float(value)
-
-
 def _prepare_disjoint_intervals(
     intervals: Sequence[TimeInterval],
 ) -> list[tuple[float, float]]:
@@ -102,18 +94,32 @@ def estimate_baseline(
         for idx, ts in enumerate(timestamps)
         if start <= ts <= end
     ]
-    eff_min_samples = max(0, min(cfg.min_samples, len(window) + 1))
-    res = _NATIVE.estimate_baseline_py(
-        metric_id,
-        window,
-        start,
-        float(cfg.window_duration_seconds),
-        float(cfg.min_valid_duration_seconds),
-        eff_min_samples,
-        float(cfg.max_gap_seconds),
-        None if cfg.max_mad is None else float(cfg.max_mad),
-        bool(cfg.angular),
-    )
+    _i64_max = (1 << 63) - 1
+    if cfg.min_samples < 0:
+        eff_min_samples = 0
+    elif cfg.min_samples <= _i64_max:
+        eff_min_samples = cfg.min_samples
+    else:
+        eff_min_samples = len(window) + 1
+    try:
+        res = _NATIVE.estimate_baseline_py(
+            metric_id,
+            window,
+            start,
+            float(cfg.window_duration_seconds),
+            float(cfg.min_valid_duration_seconds),
+            eff_min_samples,
+            float(cfg.max_gap_seconds),
+            None if cfg.max_mad is None else float(cfg.max_mad),
+            bool(cfg.angular),
+        )
+    except ValueError as error:
+        if cfg.min_samples > _i64_max:
+            msg = str(error)
+            suffix = f" and {eff_min_samples}"
+            if msg.endswith(suffix):
+                raise ValueError(f"{msg[: -len(suffix)]} and {cfg.min_samples}") from None
+        raise
     return BaselineEstimate(
         metric_id=res[0],
         baseline=float(res[1]),
@@ -151,8 +157,12 @@ def summarize_intervals(
     selected = _select_samples_in_intervals(samples, timestamps, ordered)
     eff_min_usable = max(2, min(min_usable_samples, len(selected) + 1))
     valid_count = sum(1 for _, v in selected if v is not None)
-    lo = _require_raw_float_or_none(lower, "lower") if valid_count >= eff_min_usable else None
-    hi = _require_raw_float_or_none(upper, "upper") if valid_count >= eff_min_usable else None
+    if valid_count >= eff_min_usable:
+        lo = None if lower is None else _require_finite_float(lower, "lower")
+        hi = None if upper is None else _require_finite_float(upper, "upper")
+    else:
+        lo = None
+        hi = None
     res = _NATIVE.summarize_intervals_py(
         selected,
         ordered,
