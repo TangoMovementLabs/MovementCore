@@ -146,12 +146,13 @@ def summarize_intervals(
         raise ValueError("Suggested percentiles must satisfy 0 <= lower < upper <= 100")
     if isinstance(min_usable_samples, bool) or not isinstance(min_usable_samples, int):
         raise TypeError("min_usable_samples must be an int")
-    lo = _require_raw_float_or_none(lower, "lower")
-    hi = _require_raw_float_or_none(upper, "upper")
     timestamps = _validate_monotonic_timestamps(samples)
     ordered = _prepare_disjoint_intervals(intervals)
     selected = _select_samples_in_intervals(samples, timestamps, ordered)
     eff_min_usable = max(2, min(min_usable_samples, len(selected) + 1))
+    valid_count = sum(1 for _, v in selected if v is not None)
+    lo = _require_raw_float_or_none(lower, "lower") if valid_count >= eff_min_usable else None
+    hi = _require_raw_float_or_none(upper, "upper") if valid_count >= eff_min_usable else None
     res = _NATIVE.summarize_intervals_py(
         selected,
         ordered,
@@ -192,20 +193,12 @@ def check_repeatability(
         )
     min_dur = _require_finite_float(min_hold_valid_duration, "min_hold_valid_duration")
     min_frac = _require_finite_float(min_hold_valid_fraction, "min_hold_valid_fraction")
-    if isinstance(max_gap_seconds, bool) or not isinstance(max_gap_seconds, int | float):
-        raise TypeError("max_gap_seconds must be a finite float")
-    for iv in holds:
-        if not isinstance(iv, TimeInterval):
-            raise TypeError("holds entries must be TimeInterval instances")
     try:
+        # Validate each hold sequentially so earlier hold failures take precedence over later holds.
+        for hold in holds:
+            summarize_intervals(samples, [hold], max_gap_seconds=max_gap_seconds)
         timestamps = _validate_monotonic_timestamps(samples)
-        ivs = [
-            (
-                _require_finite_float(iv.start, "TimeInterval.start"),
-                _require_finite_float(iv.end, "TimeInterval.end"),
-            )
-            for iv in holds
-        ]
+        ivs = [(float(iv.start), float(iv.end)) for iv in holds]
         selected = _select_samples_in_intervals(samples, timestamps, ivs)
         passed, reason, medians, noise = _NATIVE.check_repeatability_py(
             selected,

@@ -275,3 +275,29 @@ def test_stage_r5_calibration_qa_regressions() -> None:
         min_hold_valid_fraction=0.6,
     )
     assert rep_lazy.passed is True
+
+    # P2-03 sequential per-hold precedence: hold 0 insufficient data short-circuits before hold 3 coercion.
+    later_overflow = check_repeatability(
+        [(3.0, 10**400)],
+        holds,
+        max_gap_seconds=0.6,
+    )
+    assert later_overflow == check_repeatability([], holds, max_gap_seconds=0.6)
+    assert later_overflow.passed is False
+    assert "Not enough reliable samples" in later_overflow.reason
+
+    later_obj = check_repeatability(
+        [(3.0, object())],  # type: ignore[list-item]
+        holds,
+        max_gap_seconds=0.6,
+    )
+    assert later_obj.passed is False
+    assert "Not enough reliable samples" in later_obj.reason
+
+    with pytest.raises(ValueError, match="Not enough reliable samples"):
+        summarize_intervals(
+            [(0.0, 1.0)],
+            [TimeInterval(0.0, 1.0)],
+            max_gap_seconds=0.5,
+            lower=True,
+        )
