@@ -11,6 +11,7 @@ import json
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
+from types import MappingProxyType
 from typing import Any, Literal, NoReturn
 
 from movement_core._backend import load_native
@@ -155,6 +156,97 @@ def _value_from_wire(wire: Mapping[str, Any]) -> MetricValue:
     )
 
 
+def _encode_host_metric_value(val: MetricValue, handle: int) -> str:
+    bundle: dict[str, float] | None = None
+    scalar_float: float | None = None
+    raw_val = val.value
+    if (
+        isinstance(raw_val, int | float)
+        and not isinstance(raw_val, bool)
+        and math.isfinite(float(raw_val))
+    ):
+        scalar_float = float(raw_val)
+    elif isinstance(raw_val, dict) and all(
+        isinstance(raw_val.get(k), int | float)
+        and not isinstance(raw_val.get(k), bool)
+        and math.isfinite(float(raw_val[k]))
+        for k in _BUNDLE_KEYS
+    ):
+        bundle = {k: float(raw_val[k]) for k in _BUNDLE_KEYS}
+    return json.dumps(
+        {
+            "bundle": bundle,
+            "float": scalar_float,
+            "metric_id": val.metric_id,
+            "version": val.version,
+            "unit": val.unit,
+            "quality": {
+                "valid": val.quality.valid,
+                "reason": val.quality.reason,
+                "view_width": (
+                    _opt_f64_wire(val.quality.view_width)
+                    if val.quality.view_width is None or math.isfinite(val.quality.view_width)
+                    else None
+                ),
+            },
+            "landmark_set_used": (
+                None if val.landmark_set_used is None else list(val.landmark_set_used)
+            ),
+            "pose_origin": val.pose_origin,
+            "handle": handle,
+        }
+    )
+
+
+def _invoke_host_metric(
+    callbacks: Mapping[str, MetricComputeFn],
+    pose: Mapping[str, Landmark],
+    world_pose: Mapping[str, Landmark] | None,
+    params: Mapping[str, Any],
+    store: list[MetricValue],
+    metric_id: str,
+    ctx_json: str,
+    deps_json: str,
+) -> str:
+    fn = callbacks[metric_id]
+    ctx_data = json.loads(ctx_json)
+    sel = ctx_data["selected_landmark_set"]
+    ctx = MetricEvaluationContext(
+        pose=pose,
+        width=ctx_data["width"],
+        height=ctx_data["height"],
+        facing=ctx_data["facing"],
+        confidence=ctx_data["confidence"],
+        pose_origin=ctx_data["pose_origin"],
+        world_pose=world_pose,
+        coordinate_system=ctx_data["coordinate_system"],
+        params=params,
+        selected_landmark_set=None if sel is None else tuple(sel),
+    )
+    dep_map: dict[str, MetricValue] = {}
+    for wire in json.loads(deps_json):
+        handle = wire["host_handle"]
+        dep_map[wire["dep_id"]] = store[handle] if handle is not None else _value_from_wire(wire)
+    val = fn(ctx, MappingProxyType(dep_map))
+    if not isinstance(val, MetricValue):
+        raise TypeError(f"Metric {metric_id!r} compute callable must return a MetricValue")
+    store.append(val)
+    return _encode_host_metric_value(val, len(store) - 1)
+
+
+def _decode_execution_payload(
+    plan: MetricExecutionPlan,
+    data: Mapping[str, Any],
+    store: Sequence[MetricValue],
+) -> MetricExecutionResult:
+    results: dict[str, MetricValue] = {}
+    for mid, wire in zip(data["result_ids"], data["results"], strict=True):
+        handle = wire["host_handle"]
+        results[mid] = store[handle] if handle is not None else _value_from_wire(wire)
+    counts = {mid: int(data["execution_counts"][mid]) for mid in plan.execution_order}
+    return MetricExecutionResult(plan=plan, results=results, execution_counts=counts)
+
+
 class MetricRegistry:
     """Instance-scoped registry and deterministic DAG executor for metrics."""
 
@@ -267,7 +359,9 @@ class MetricRegistry:
         conf_value = float(eff_conf)
         if not math.isfinite(conf_value):
             raise ValueError("confidence must be finite")
-        eff_params = dict(params) if params is not None else {}
+        eff_params = MappingProxyType(dict(params) if params is not None else {})
+        pose_ro = MappingProxyType(dict(pose))
+        world_pose_ro = None if world_pose is None else MappingProxyType(dict(world_pose))
         side = eff_params.get("side")
         preferred_side = side if isinstance(side, str) and side in ("left", "right") else None
         explicit_origin: str | None = None
@@ -298,62 +392,15 @@ class MetricRegistry:
         callbacks = dict(self._callbacks)  # snapshot consistent with the native registry clone
 
         def _dispatch(metric_id: str, ctx_json: str, deps_json: str) -> str:
-            fn = callbacks[metric_id]
-            ctx_data = json.loads(ctx_json)
-            sel = ctx_data["selected_landmark_set"]
-            ctx = MetricEvaluationContext(
-                pose=pose,
-                width=ctx_data["width"],
-                height=ctx_data["height"],
-                facing=ctx_data["facing"],
-                confidence=ctx_data["confidence"],
-                pose_origin=ctx_data["pose_origin"],
-                world_pose=world_pose,
-                coordinate_system=ctx_data["coordinate_system"],
-                params=eff_params,
-                selected_landmark_set=None if sel is None else tuple(sel),
-            )
-            dep_map: dict[str, MetricValue] = {}
-            for wire in json.loads(deps_json):
-                handle = wire["host_handle"]
-                dep_map[wire["dep_id"]] = (
-                    store[handle] if handle is not None else _value_from_wire(wire)
-                )
-            val = fn(ctx, dep_map)
-            if not isinstance(val, MetricValue):
-                raise TypeError(
-                    f"Metric {metric_id!r} compute callable must return a MetricValue"
-                )
-            store.append(val)
-            bundle: dict[str, float] | None = None
-            raw_val = val.value
-            if isinstance(raw_val, dict) and all(
-                isinstance(raw_val.get(k), int | float)
-                and not isinstance(raw_val.get(k), bool)
-                and math.isfinite(float(raw_val[k]))
-                for k in _BUNDLE_KEYS
-            ):
-                bundle = {k: float(raw_val[k]) for k in _BUNDLE_KEYS}
-            return json.dumps(
-                {
-                    "bundle": bundle,
-                    "metric_id": val.metric_id,
-                    "version": val.version,
-                    "unit": val.unit,
-                    "quality": {
-                        "valid": val.quality.valid,
-                        "reason": val.quality.reason,
-                        "view_width": _opt_f64_wire(val.quality.view_width)
-                        if val.quality.view_width is None
-                        or math.isfinite(val.quality.view_width)
-                        else None,
-                    },
-                    "landmark_set_used": (
-                        None if val.landmark_set_used is None else list(val.landmark_set_used)
-                    ),
-                    "pose_origin": val.pose_origin,
-                    "handle": len(store) - 1,
-                }
+            return _invoke_host_metric(
+                callbacks,
+                pose_ro,
+                world_pose_ro,
+                eff_params,
+                store,
+                metric_id,
+                ctx_json,
+                deps_json,
             )
 
         try:
@@ -367,13 +414,7 @@ class MetricRegistry:
             )
         except ValueError as exc:
             _raise_mapped(exc)
-        data = json.loads(raw)
-        results: dict[str, MetricValue] = {}
-        for mid, wire in zip(data["result_ids"], data["results"], strict=True):
-            handle = wire["host_handle"]
-            results[mid] = store[handle] if handle is not None else _value_from_wire(wire)
-        counts = {mid: int(data["execution_counts"][mid]) for mid in plan.execution_order}
-        return MetricExecutionResult(plan=plan, results=results, execution_counts=counts)
+        return _decode_execution_payload(plan, json.loads(raw), store)
 
     def evaluate_envelope(
         self,

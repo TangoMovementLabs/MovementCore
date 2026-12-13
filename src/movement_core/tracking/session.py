@@ -21,6 +21,7 @@ from .models import (
     _anchor_from_raw,
     _anchor_to_raw,
     _candidate_to_raw,
+    _clamp_optional_cap,
     _config_to_json,
     _dumps_tracking,
     _frame_obs_to_raw,
@@ -77,6 +78,13 @@ class SessionTracker:
     ) -> list[TrackAnchor]:
         """Validate anchor ordering, target consistency, and finite-history cap via Rust."""
         items = list(anchors)
+        if (
+            max_history_frames is not None
+            and not isinstance(max_history_frames, bool)
+            and isinstance(max_history_frames, int)
+            and max_history_frames >= 0
+        ):
+            max_history_frames = _clamp_optional_cap(max_history_frames)
         raw = _NATIVE.validate_anchors_json(
             _dumps_tracking([_anchor_to_raw(a) for a in items]),
             max_history_frames,

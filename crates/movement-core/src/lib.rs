@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Pure Rust, UI-independent movement analysis core (`MC-RUST-001` Stage R5).
+//! Pure Rust, UI-independent movement analysis core (`MC-RUST-001` Stage R6).
 //!
 //! This crate intentionally excludes Python/PyO3, NumPy, ML inference, GUI,
 //! network, and filesystem runtime dependencies so the same numerical engine
@@ -10,6 +10,7 @@ pub mod calibration;
 pub mod contracts;
 pub mod geometry;
 pub mod metrics;
+pub mod pipelines;
 pub mod quality;
 pub mod temporal;
 pub mod tracking;
@@ -34,6 +35,11 @@ pub use contracts::{
 pub use geometry::{
     SagittalAngles, TorsoAxisAlignment, calculate, pixel, torso_axis_alignment, wrapped,
     wrapped_i64,
+};
+pub use pipelines::{
+    AnalysisSession as NativePipelineSession, EvalKey, FrameAnalysisResult as PipelineFrameResult,
+    KeyedTemporalEvent, NoPipelineHost, PipelineConfig, PipelineError, PipelineHostCompute,
+    PipelineMetricConfig, TrackAnalysisResult as PipelineTrackResult,
 };
 pub use quality::reliable;
 pub use temporal::{

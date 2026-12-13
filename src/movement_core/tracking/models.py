@@ -161,6 +161,15 @@ class TrackingConfig:
         _NATIVE.validate_tracking_config_json(_config_to_json(self))
 
 
+_MAX_NATIVE_CAP = (1 << 63) - 1
+
+
+def _clamp_optional_cap(value: int | None) -> int | None:
+    if value is None:
+        return None
+    return min(value, _MAX_NATIVE_CAP)
+
+
 def _config_to_json(cfg: TrackingConfig) -> str:
     return _dumps_tracking(
         {
@@ -193,7 +202,7 @@ def _config_to_json(cfg: TrackingConfig) -> str:
                 cfg.shot_cut_jump_fraction, "shot_cut_jump_fraction"
             ),
             "max_tracks": int(cfg.max_tracks),
-            "max_history_frames": cfg.max_history_frames,
+            "max_history_frames": _clamp_optional_cap(cfg.max_history_frames),
             "algorithm_version": cfg.algorithm_version,
             "allow_unanchored_post_cut_rebind": cfg.allow_unanchored_post_cut_rebind,
         }

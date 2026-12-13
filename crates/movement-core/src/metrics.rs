@@ -1218,6 +1218,8 @@ struct HostValueWire {
     handle: u64,
     #[serde(default)]
     bundle: Option<HostBundleWire>,
+    #[serde(default)]
+    float: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -1241,13 +1243,20 @@ pub fn parse_host_metric_value_json(payload: &str) -> Result<MetricValue, String
         serde_json::from_str(payload).map_err(|e| format!("invalid host metric value: {e}"))?;
     let pose_origin = PoseOrigin::parse(&wire.pose_origin)
         .ok_or_else(|| "invalid host metric pose_origin".to_owned())?;
-    let value = wire.bundle.map(|b| {
-        MetricPayload::Bundle(SagittalAngles {
-            head_forward: b.head_forward,
-            head_inclination: b.head_inclination,
-            trunk_inclination: b.trunk_inclination,
+    let value = wire
+        .bundle
+        .map(|b| {
+            MetricPayload::Bundle(SagittalAngles {
+                head_forward: b.head_forward,
+                head_inclination: b.head_inclination,
+                trunk_inclination: b.trunk_inclination,
+            })
         })
-    });
+        .or_else(|| {
+            wire.float
+                .filter(|f| f.is_finite())
+                .map(MetricPayload::Float)
+        });
     Ok(MetricValue {
         metric_id: wire.metric_id,
         version: wire.version,
@@ -1452,5 +1461,15 @@ mod tests {
         assert_eq!(over_limit.len(), crate::contracts::MAX_JSON_BYTES + 1);
         let err = parse_host_metric_value_json(&over_limit).unwrap_err();
         assert!(err.contains("exceeds maximum size"));
+
+        let float_payload = r#"{"metric_id":"custom","version":"1.0","unit":"deg","quality":{"valid":true,"reason":"","view_width":null},"landmark_set_used":null,"pose_origin":"detected","handle":7,"float":12.5}"#;
+        let mv = parse_host_metric_value_json(float_payload).unwrap();
+        assert_eq!(mv.host_handle, Some(7));
+        assert_eq!(mv.value, Some(MetricPayload::Float(12.5)));
+
+        let nan_float_payload = r#"{"metric_id":"custom","version":"1.0","unit":"deg","quality":{"valid":true,"reason":"","view_width":null},"landmark_set_used":null,"pose_origin":"detected","handle":8,"float":null}"#;
+        let mv_none = parse_host_metric_value_json(nan_float_payload).unwrap();
+        assert_eq!(mv_none.host_handle, Some(8));
+        assert_eq!(mv_none.value, None);
     }
 }
