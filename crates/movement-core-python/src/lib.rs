@@ -1,13 +1,16 @@
-//! PyO3 native extension (`movement_core._native`) for MovementCore (`MC-RUST-001` Stage R5).
+//! PyO3 native extension (`movement_core._native`) for MovementCore (`MC-RUST-001` Stage R6).
 
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 use movement_core::{
     AnalysisRegion, BaselineConfig, CONTRACT_VERSION, CoordinateSystem, CoreError, ENGINE_BACKEND,
-    FrameObservation, FrameToEnvelopeOptions, Landmark, PoseOrigin, SessionTracker, TemporalConfig,
-    TemporalEvaluator, TemporalEvent, TemporalThreshold, TimeInterval, TrackAnchor, TrackCandidate,
-    TrackingConfig, VERSION, are_near_duplicate_candidates, calculate, canonical_xy,
-    check_repeatability, envelope_to_frame_observation, estimate_baseline, exponential_smooth_step,
+    EvalKey, FrameObservation, FrameToEnvelopeOptions, KeyedTemporalEvent, Landmark,
+    NativePipelineSession, PipelineConfig, PipelineError, PipelineFrameResult, PipelineHostCompute,
+    PoseOrigin, SessionTracker, TemporalConfig, TemporalEvaluator, TemporalEvent,
+    TemporalThreshold, TimeInterval, TrackAnchor, TrackCandidate, TrackingConfig, VERSION,
+    are_near_duplicate_candidates, calculate, canonical_xy, check_repeatability,
+    envelope_to_frame_observation, estimate_baseline, exponential_smooth_step,
     extract_pose_candidate, filter_and_deduplicate_candidates, filter_and_deduplicate_poses,
     frame_observation_to_envelope, infer_pose_origin, normalize_pose_origin,
     parse_observation_json, parse_sequence_json, parse_tracking_frame_observation_json,
@@ -17,7 +20,7 @@ use movement_core::{
     validate_anchors, wrapped, wrapped_i64,
 };
 use pyo3::IntoPyObjectExt;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 
 use movement_core::metrics::{
@@ -1158,6 +1161,433 @@ fn backend_info() -> (&'static str, &'static str, &'static str) {
     (ENGINE_BACKEND, VERSION, CONTRACT_VERSION)
 }
 
+fn pipeline_err_to_py(err: &PipelineError) -> PyErr {
+    match err {
+        PipelineError::ContractValidation(msg) => {
+            PyValueError::new_err(format!("MCCONTRACT|{msg}"))
+        }
+        PipelineError::Metric(merr) => metric_err_to_py(merr),
+        PipelineError::SessionState(msg) => PyRuntimeError::new_err(msg.clone()),
+        PipelineError::Validation(msg) => PyValueError::new_err(msg.clone()),
+    }
+}
+
+/// Trusted Python dispatch callback for [`NativeAnalysisSession`] parameterized by `pose_index`.
+struct PyPipelineHost<'py> {
+    dispatch: Bound<'py, PyAny>,
+    error: Option<PyErr>,
+}
+
+impl PipelineHostCompute for PyPipelineHost<'_> {
+    fn compute(
+        &mut self,
+        pose_index: usize,
+        defn: &MetricDefinition,
+        ctx: &EvalContext,
+        deps: &[MetricValue],
+    ) -> Result<MetricValue, ComputeError> {
+        let ctx_json = serde_json::json!({
+            "width": ctx.width,
+            "height": ctx.height,
+            "facing": ctx.facing,
+            "confidence": ctx.confidence,
+            "pose_origin": ctx.pose_origin.as_str(),
+            "coordinate_system": ctx.coordinate_system,
+            "selected_landmark_set": ctx.selected_landmark_set,
+        })
+        .to_string();
+        let deps_json = serde_json::Value::Array(
+            deps.iter()
+                .zip(defn.dependencies.iter())
+                .map(|(dep, dep_id)| {
+                    let mut wire = dep.to_wire();
+                    if let Some(obj) = wire.as_object_mut() {
+                        obj.insert(
+                            "dep_id".to_owned(),
+                            serde_json::Value::String(dep_id.clone()),
+                        );
+                    }
+                    wire
+                })
+                .collect(),
+        )
+        .to_string();
+        let py = self.dispatch.py();
+        let raw =
+            match self
+                .dispatch
+                .call1((pose_index, defn.metric_id.as_str(), ctx_json, deps_json))
+            {
+                Ok(obj) => obj,
+                Err(err) => {
+                    if err.is_instance_of::<PyValueError>(py) {
+                        return Err(ComputeError::Value(err.value(py).to_string()));
+                    }
+                    self.error = Some(err);
+                    return Err(ComputeError::Fatal(
+                        "host metric callback raised".to_owned(),
+                    ));
+                }
+            };
+        let text: String = match raw.extract() {
+            Ok(t) => t,
+            Err(err) => {
+                self.error = Some(err);
+                return Err(ComputeError::Fatal(
+                    "host metric dispatch returned non-str".to_owned(),
+                ));
+            }
+        };
+        parse_host_metric_value_json(&text).map_err(ComputeError::Fatal)
+    }
+}
+
+/// RAII guard temporarily removing [`NativePipelineSession`] from its `Mutex` so ZERO
+/// Rust locks or borrows remain held across Python host callbacks.
+struct SessionGuard<'a> {
+    slot: &'a Mutex<Option<NativePipelineSession>>,
+    value: Option<NativePipelineSession>,
+}
+
+impl<'a> SessionGuard<'a> {
+    fn take(slot: &'a Mutex<Option<NativePipelineSession>>) -> PyResult<Self> {
+        let mut locked = slot.try_lock().map_err(|_| {
+            PyRuntimeError::new_err("Reentrant call on active AnalysisSession is not permitted")
+        })?;
+        let sess = locked.take().ok_or_else(|| {
+            PyRuntimeError::new_err("Reentrant call on active AnalysisSession is not permitted")
+        })?;
+        Ok(Self {
+            slot,
+            value: Some(sess),
+        })
+    }
+
+    fn as_ref(&self) -> &NativePipelineSession {
+        self.value
+            .as_ref()
+            .expect("session present while guard live")
+    }
+
+    fn as_mut(&mut self) -> &mut NativePipelineSession {
+        self.value
+            .as_mut()
+            .expect("session present while guard live")
+    }
+}
+
+impl Drop for SessionGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(sess) = self.value.take() {
+            if let Ok(mut locked) = self.slot.lock() {
+                *locked = Some(sess);
+            }
+        }
+    }
+}
+
+fn frame_result_to_json(res: &PipelineFrameResult) -> PyResult<String> {
+    let mut tracks_wire: Vec<serde_json::Value> = Vec::with_capacity(res.tracks.len());
+    for tr in &res.tracks {
+        let mut temporal_obj = serde_json::Map::new();
+        for (mid, sample) in &tr.temporal {
+            temporal_obj.insert(
+                mid.clone(),
+                serde_json::json!({
+                    "timestamp": sample.timestamp,
+                    "metric_id": sample.metric_id,
+                    "raw": sample.raw,
+                    "smoothed": sample.smoothed,
+                    "delta": sample.delta,
+                    "state": sample.state.as_str(),
+                    "semantics": sample.semantics.as_str(),
+                    "gap_reset": sample.gap_reset,
+                }),
+            );
+        }
+        let counts_obj: serde_json::Map<String, serde_json::Value> = tr
+            .metrics
+            .execution_counts
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::Value::from(*v)))
+            .collect();
+        let metrics_obj = serde_json::json!({
+            "plan": tr.metrics.plan,
+            "result_ids": tr.metrics.result_ids,
+            "results": tr.metrics.results.iter().map(MetricValue::to_wire).collect::<Vec<_>>(),
+            "execution_counts": counts_obj,
+        });
+        let identity_val = serde_json::to_value(&tr.identity).map_err(|e| {
+            PyValueError::new_err(format!("Failed to serialize IdentityRecord: {e}"))
+        })?;
+        tracks_wire.push(serde_json::json!({
+            "orig_index": tr.orig_index,
+            "track_id": tr.track_id,
+            "slot": tr.slot,
+            "identity": identity_val,
+            "pose_origin": tr.pose_origin.as_str(),
+            "metrics": metrics_obj,
+            "temporal": serde_json::Value::Object(temporal_obj),
+            "display_only": tr.display_only,
+        }));
+    }
+    let body = serde_json::json!({
+        "session_id": res.session_id,
+        "frame_index": res.frame_index,
+        "timestamp": res.timestamp,
+        "width": res.width,
+        "height": res.height,
+        "tracks": tracks_wire,
+        "lost_track_ids": res.lost_track_ids,
+        "cancelled": res.cancelled,
+        "error": res.error,
+    });
+    Ok(body.to_string())
+}
+
+fn eval_key_to_wire(key: &EvalKey) -> serde_json::Value {
+    match key {
+        EvalKey::External {
+            namespace,
+            track_id,
+        } => serde_json::json!({
+            "kind": "ext",
+            "namespace": namespace,
+            "track_id": track_id,
+            "index": serde_json::Value::Null,
+        }),
+        EvalKey::Tracker {
+            namespace,
+            track_id,
+        } => serde_json::json!({
+            "kind": "tracker",
+            "namespace": namespace,
+            "track_id": track_id,
+            "index": serde_json::Value::Null,
+        }),
+        EvalKey::Slot { index } => serde_json::json!({
+            "kind": "slot",
+            "namespace": "",
+            "track_id": serde_json::Value::Null,
+            "index": index,
+        }),
+    }
+}
+
+fn event_to_json_val(ev: &TemporalEvent) -> serde_json::Value {
+    serde_json::json!({
+        "metric_id": ev.metric_id,
+        "start_timestamp": ev.start_timestamp,
+        "confirmed_timestamp": ev.confirmed_timestamp,
+        "peak_deviation": ev.peak_deviation,
+        "end_timestamp": ev.end_timestamp,
+        "end_reason": ev.end_reason,
+    })
+}
+
+fn keyed_event_to_json_val(entry: &KeyedTemporalEvent) -> serde_json::Value {
+    serde_json::json!({
+        "segment_index": entry.segment_index,
+        "key": eval_key_to_wire(&entry.key),
+        "event": event_to_json_val(&entry.event),
+    })
+}
+
+/// Session-scoped native analysis orchestrator bridging tracking, DAG metrics, and temporal state.
+#[pyclass]
+pub struct NativeAnalysisSession {
+    inner: Mutex<Option<NativePipelineSession>>,
+}
+
+#[pymethods]
+impl NativeAnalysisSession {
+    #[new]
+    fn new(
+        config_json: &str,
+        registry: &NativeMetricRegistry,
+        anchors_json: &str,
+    ) -> PyResult<Self> {
+        check_json_size(config_json, "PipelineConfig")?;
+        check_json_size(anchors_json, "TrackAnchor list")?;
+        let config: PipelineConfig = serde_json::from_str(config_json)
+            .map_err(|e| PyValueError::new_err(format!("Invalid PipelineConfig JSON: {e}")))?;
+        let anchors: Vec<TrackAnchor> = serde_json::from_str(anchors_json)
+            .map_err(|e| PyValueError::new_err(format!("Invalid TrackAnchor JSON: {e}")))?;
+        let sess = NativePipelineSession::new(config, registry.inner.clone(), &anchors)
+            .map_err(|e| pipeline_err_to_py(&e))?;
+        Ok(Self {
+            inner: Mutex::new(Some(sess)),
+        })
+    }
+
+    #[getter]
+    fn closed(&self) -> PyResult<bool> {
+        let guard = SessionGuard::take(&self.inner)?;
+        Ok(guard.as_ref().closed())
+    }
+
+    #[getter]
+    fn cancelled(&self) -> PyResult<bool> {
+        let guard = SessionGuard::take(&self.inner)?;
+        Ok(guard.as_ref().cancelled())
+    }
+
+    #[getter]
+    fn frame_index(&self) -> PyResult<i64> {
+        let guard = SessionGuard::take(&self.inner)?;
+        Ok(guard.as_ref().frame_index())
+    }
+
+    #[getter]
+    fn segment_index(&self) -> PyResult<usize> {
+        let guard = SessionGuard::take(&self.inner)?;
+        Ok(guard.as_ref().segment_index())
+    }
+
+    #[getter]
+    fn last_timestamp(&self) -> PyResult<Option<f64>> {
+        let guard = SessionGuard::take(&self.inner)?;
+        Ok(guard.as_ref().last_timestamp())
+    }
+
+    #[getter]
+    fn history_len(&self) -> PyResult<usize> {
+        let guard = SessionGuard::take(&self.inner)?;
+        Ok(guard.as_ref().history().len())
+    }
+
+    fn check_not_busy(&self) -> PyResult<()> {
+        let _guard = SessionGuard::take(&self.inner)?;
+        Ok(())
+    }
+
+    fn cancel(&self) -> PyResult<()> {
+        let mut guard = SessionGuard::take(&self.inner)?;
+        guard.as_mut().cancel();
+        Ok(())
+    }
+
+    fn reset(&self) -> PyResult<()> {
+        let mut guard = SessionGuard::take(&self.inner)?;
+        guard.as_mut().reset().map_err(|e| pipeline_err_to_py(&e))
+    }
+
+    fn pause(&self, reason: &str) -> PyResult<()> {
+        let mut guard = SessionGuard::take(&self.inner)?;
+        guard
+            .as_mut()
+            .pause(reason)
+            .map_err(|e| pipeline_err_to_py(&e))
+    }
+
+    fn close(&self) -> PyResult<()> {
+        let mut guard = SessionGuard::take(&self.inner)?;
+        guard.as_mut().close();
+        Ok(())
+    }
+
+    #[pyo3(signature = (track_id=None, track_namespace=None))]
+    fn events_list(
+        &self,
+        track_id: Option<&str>,
+        track_namespace: Option<&str>,
+    ) -> PyResult<Vec<NativeEventTuple>> {
+        let guard = SessionGuard::take(&self.inner)?;
+        Ok(guard
+            .as_ref()
+            .events(track_id, track_namespace)
+            .iter()
+            .map(event_to_tuple)
+            .collect())
+    }
+
+    #[pyo3(signature = (track_id=None, track_namespace=None))]
+    fn events_with_metadata_json(
+        &self,
+        track_id: Option<&str>,
+        track_namespace: Option<&str>,
+    ) -> PyResult<String> {
+        let guard = SessionGuard::take(&self.inner)?;
+        let entries: Vec<serde_json::Value> = guard
+            .as_ref()
+            .events_with_metadata(track_id, track_namespace)
+            .iter()
+            .map(keyed_event_to_json_val)
+            .collect();
+        Ok(serde_json::Value::Array(entries).to_string())
+    }
+
+    #[pyo3(signature = (envelope_json, anchors_json, preferred_side, dispatch))]
+    fn process_observation_json(
+        &self,
+        envelope_json: &str,
+        anchors_json: &str,
+        preferred_side: Option<&str>,
+        dispatch: Bound<'_, PyAny>,
+    ) -> PyResult<String> {
+        check_json_size(envelope_json, "ObservationEnvelope")?;
+        check_json_size(anchors_json, "TrackAnchor list")?;
+        let env = parse_observation_json(envelope_json, true)
+            .map_err(|e| PyValueError::new_err(format!("MCCONTRACT|{e}")))?;
+        let anchors: Vec<TrackAnchor> = serde_json::from_str(anchors_json)
+            .map_err(|e| PyValueError::new_err(format!("Invalid TrackAnchor JSON: {e}")))?;
+        let mut guard = SessionGuard::take(&self.inner)?;
+        let mut host = PyPipelineHost {
+            dispatch,
+            error: None,
+        };
+        let outcome =
+            guard
+                .as_mut()
+                .process_observation_envelope(&env, &anchors, preferred_side, &mut host);
+        if let Some(err) = host.error.take() {
+            return Err(err);
+        }
+        let res = outcome.map_err(|e| pipeline_err_to_py(&e))?;
+        frame_result_to_json(&res)
+    }
+
+    #[pyo3(signature = (timestamp, width, height, poses_json, preferred_side, dispatch))]
+    fn process_continuous_json(
+        &self,
+        timestamp: f64,
+        width: i64,
+        height: i64,
+        poses_json: &str,
+        preferred_side: Option<&str>,
+        dispatch: Bound<'_, PyAny>,
+    ) -> PyResult<String> {
+        check_json_size(poses_json, "poses")?;
+        let raw_poses: Vec<String> = {
+            let arr: Vec<serde_json::Value> = serde_json::from_str(poses_json)
+                .map_err(|e| PyValueError::new_err(format!("Invalid poses JSON: {e}")))?;
+            arr.into_iter().map(|v| v.to_string()).collect()
+        };
+        let mut poses: Vec<BTreeMap<String, Landmark>> = Vec::with_capacity(raw_poses.len());
+        for raw_pose in raw_poses {
+            poses.push(parse_tracking_landmark_map_json(&raw_pose).map_err(core_err_to_py)?);
+        }
+        let mut guard = SessionGuard::take(&self.inner)?;
+        let mut host = PyPipelineHost {
+            dispatch,
+            error: None,
+        };
+        let outcome = guard.as_mut().process_continuous_observation(
+            timestamp,
+            width,
+            height,
+            &poses,
+            preferred_side,
+            &mut host,
+        );
+        if let Some(err) = host.error.take() {
+            return Err(err);
+        }
+        let res = outcome.map_err(|e| pipeline_err_to_py(&e))?;
+        frame_result_to_json(&res)
+    }
+}
+
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ENGINE_BACKEND", ENGINE_BACKEND)?;
@@ -1167,6 +1597,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativeSessionTracker>()?;
     m.add_class::<NativeMetricRegistry>()?;
     m.add_class::<NativeTemporalEvaluator>()?;
+    m.add_class::<NativeAnalysisSession>()?;
     m.add_function(wrap_pyfunction!(pixel_xy, m)?)?;
     m.add_function(wrap_pyfunction!(wrapped_deg, m)?)?;
     m.add_function(wrap_pyfunction!(reliable_landmark, m)?)?;

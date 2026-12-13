@@ -2274,6 +2274,81 @@ impl SessionTracker {
             anchors,
         )
     }
+
+    /// Capture an O(1)-frame rollback snapshot prior to executing downstream metric callbacks.
+    pub(crate) fn snapshot_for_rollback(&self) -> TrackerRollback {
+        let cap = self.config.max_history_frames.unwrap_or(usize::MAX);
+        TrackerRollback {
+            pending_anchors: self.pending_anchors.clone(),
+            next_track_seq: self.next_track_seq,
+            active_tracks: self.active_tracks.clone(),
+            slot_to_track: self.slot_to_track.clone(),
+            terminated_ids: self.terminated_ids.clone(),
+            has_seen_any_track: self.has_seen_any_track,
+            cut_blocked_slots: self.cut_blocked_slots.clone(),
+            prev_ts: self.prev_ts,
+            frames_len: self.frames.len(),
+            evicted_frame: if self.frames.len() >= cap {
+                self.frames.front().cloned()
+            } else {
+                None
+            },
+            diagnostics: self.diagnostics.clone(),
+            traces_len: self.traces.len(),
+            evicted_trace: if self.traces.len() >= cap {
+                self.traces.front().cloned()
+            } else {
+                None
+            },
+        }
+    }
+
+    /// Restore tracker state cleanly when a downstream per-frame operation fails mid-frame.
+    pub(crate) fn restore_rollback(&mut self, snap: TrackerRollback) {
+        self.pending_anchors = snap.pending_anchors;
+        self.next_track_seq = snap.next_track_seq;
+        self.active_tracks = snap.active_tracks;
+        self.slot_to_track = snap.slot_to_track;
+        self.terminated_ids = snap.terminated_ids;
+        self.has_seen_any_track = snap.has_seen_any_track;
+        self.cut_blocked_slots = snap.cut_blocked_slots;
+        self.prev_ts = snap.prev_ts;
+        self.diagnostics = snap.diagnostics;
+        if let Some(front) = snap.evicted_frame {
+            self.frames.pop_back();
+            if self.frames.len() < snap.frames_len {
+                self.frames.push_front(front);
+            }
+        } else {
+            self.frames.truncate(snap.frames_len);
+        }
+        if let Some(front) = snap.evicted_trace {
+            self.traces.pop_back();
+            if self.traces.len() < snap.traces_len {
+                self.traces.push_front(front);
+            }
+        } else {
+            self.traces.truncate(snap.traces_len);
+        }
+    }
+}
+
+/// Snapshot enabling atomic rollback of a single [`SessionTracker`] step.
+#[derive(Debug, Clone)]
+pub(crate) struct TrackerRollback {
+    pending_anchors: Vec<TrackAnchor>,
+    next_track_seq: u64,
+    active_tracks: Vec<TrackState>,
+    slot_to_track: BTreeMap<String, String>,
+    terminated_ids: VecDeque<String>,
+    has_seen_any_track: bool,
+    cut_blocked_slots: BTreeSet<String>,
+    prev_ts: Option<f64>,
+    frames_len: usize,
+    evicted_frame: Option<TrackedFrame>,
+    diagnostics: VecDeque<Map<String, Value>>,
+    traces_len: usize,
+    evicted_trace: Option<AssignmentTrace>,
 }
 
 /// Track persistent identities across an ordered sequence of `(frame_index, FrameObservation)`.
