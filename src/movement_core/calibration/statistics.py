@@ -115,7 +115,7 @@ def estimate_baseline(
         )
     except ValueError as error:
         msg = str(error)
-        prefix, sep, _ = msg.partition("; need ")
+        prefix, sep, _ = msg.rpartition("; need ")
         if sep and msg.startswith(f"Calibration rejected for {metric_id}: "):
             raise ValueError(
                 f"{prefix}; need {cfg.min_valid_duration_seconds}s and {cfg.min_samples}"

@@ -233,9 +233,9 @@ fn median_f64(values: &[f64]) -> Result<f64, CoreError> {
             "median requires at least one value".to_owned(),
         ));
     }
-    if values.iter().any(|v| v.is_nan()) {
+    if values.iter().any(|v| !v.is_finite()) {
         return Err(CoreError::ContractValidation(
-            "median inputs must not contain NaN".to_owned(),
+            "median inputs must contain only finite values".to_owned(),
         ));
     }
     let mut sorted = values.to_vec();
@@ -307,10 +307,22 @@ pub fn estimate_baseline(
 
     let mut values: Vec<f64> = valid.iter().map(|&(_, v)| v).collect();
     if config.angular {
-        let anchor = wrap_angle_safe(values[0]);
-        for v in &mut values {
-            let w = wrap_angle_safe(*v);
-            *v = anchor + wrapped(w - anchor);
+        let anchor = values[0];
+        let direct_safe = anchor.abs() <= 1e12
+            && values.iter().all(|&v| {
+                let diff = v - anchor;
+                diff.is_finite() && (anchor + wrapped(diff)).is_finite()
+            });
+        if direct_safe {
+            for v in &mut values {
+                *v = anchor + wrapped(*v - anchor);
+            }
+        } else {
+            let wrapped_anchor = wrap_angle_safe(anchor);
+            for v in &mut values {
+                let w = wrap_angle_safe(*v);
+                *v = wrapped_anchor + wrapped(w - wrapped_anchor);
+            }
         }
     }
     if values.iter().any(|v| !v.is_finite()) {
@@ -770,5 +782,30 @@ mod tests {
             ..ang_cfg
         };
         assert!(estimate_baseline("ang3", &ang3, 0.0, &ang3_strict).is_err());
+
+        // P1-02: antipodal ordinary angles preserve exact Python baseline/MAD and max_mad rejection.
+        let antipodal = [(0.0, Some(-27.8)), (0.25, Some(152.2)), (0.5, Some(100.0))];
+        let antipodal_est = estimate_baseline("antipodal", &antipodal, 0.0, &ang_cfg).unwrap();
+        assert!((antipodal_est.baseline - (-27.8)).abs() < 1e-12);
+        assert!((antipodal_est.mad - 127.8).abs() < 1e-12);
+        let antipodal_strict = BaselineConfig {
+            max_mad: Some(60.0),
+            ..ang_cfg
+        };
+        assert!(estimate_baseline("antipodal", &antipodal, 0.0, &antipodal_strict).is_err());
+
+        // P2-06: infinity rejection in linear_quantile, median_f64, and linear estimate_baseline deviations.
+        assert!(median_f64(&[0.0, 0.0, f64::INFINITY]).is_err());
+        assert!(median_f64(&[f64::NEG_INFINITY, 0.0]).is_err());
+        assert!(linear_quantile(&[0.0, f64::INFINITY], 0.5).is_err());
+        let lin_inf_dev = [(0.0, Some(-1e308)), (0.25, Some(1e308)), (0.5, Some(1e308))];
+        let lin_inf_cfg = BaselineConfig {
+            angular: false,
+            min_samples: 2,
+            min_valid_duration_seconds: 0.25,
+            max_mad: Some(0.0),
+            ..BaselineConfig::default()
+        };
+        assert!(estimate_baseline("lin_inf_dev", &lin_inf_dev, 0.0, &lin_inf_cfg).is_err());
     }
 }

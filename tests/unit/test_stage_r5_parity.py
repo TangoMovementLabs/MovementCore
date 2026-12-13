@@ -395,3 +395,58 @@ def test_stage_r5_calibration_qa_regressions() -> None:
                 config=BaselineConfig(min_valid_duration_seconds=dur),
             )
         assert expected_text in str(exc_info.value)
+
+    # P1-02: antipodal ordinary angles preserve exact baseline/MAD and max_mad rejection.
+    antipodal_samples = [(0.0, -27.8), (0.25, 152.2), (0.5, 100.0)]
+    antipodal_est = estimate_baseline(
+        "m",
+        antipodal_samples,
+        start_timestamp=0.0,
+        config=BaselineConfig(
+            angular=True,
+            min_samples=2,
+            min_valid_duration_seconds=0.25,
+            max_mad=None,
+        ),
+    )
+    assert antipodal_est.baseline == pytest.approx(-27.8, abs=1e-12)
+    assert antipodal_est.mad == pytest.approx(127.8, abs=1e-12)
+    with pytest.raises(ValueError, match=r"Calibration rejected: unstable m"):
+        estimate_baseline(
+            "m",
+            antipodal_samples,
+            start_timestamp=0.0,
+            config=BaselineConfig(
+                angular=True,
+                min_samples=2,
+                min_valid_duration_seconds=0.25,
+                max_mad=60.0,
+            ),
+        )
+
+    # P2-06: linear median/MAD explicitly rejects infinite intermediate deviations.
+    with pytest.raises(ValueError, match=r"median inputs must contain only finite values"):
+        estimate_baseline(
+            "m",
+            [(0.0, -1e308), (0.25, 1e308), (0.5, 1e308)],
+            start_timestamp=0.0,
+            config=BaselineConfig(
+                angular=False,
+                min_samples=2,
+                min_valid_duration_seconds=0.25,
+                max_mad=0.0,
+            ),
+        )
+
+    # P3-05: diagnostic reconstruction preserves delimiter substrings in metric_id.
+    with pytest.raises(ValueError) as metric_id_exc:
+        estimate_baseline(
+            "m; need x",
+            [],
+            start_timestamp=0.0,
+            config=BaselineConfig(min_valid_duration_seconds=2),
+        )
+    assert (
+        str(metric_id_exc.value)
+        == "Calibration rejected for m; need x: 0.00s valid, 0 samples; need 2s and 10"
+    )
