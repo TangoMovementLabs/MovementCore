@@ -127,6 +127,41 @@ class NativeMetricRegistry:
         dispatch: Callable[[str, str, str], str],
     ) -> str: ...
 
+class NativeTemporalEvaluator:
+    @property
+    def metric_id(self) -> str: ...
+    @property
+    def smoothed(self) -> float | None: ...
+    @property
+    def last_timestamp(self) -> float | None: ...
+    @property
+    def active_event(
+        self,
+    ) -> tuple[str, float, float, float, float | None, str | None] | None: ...
+    @property
+    def events(
+        self,
+    ) -> list[tuple[str, float, float, float, float | None, str | None]]: ...
+    def __init__(
+        self,
+        metric_id: str,
+        baseline: float = 0.0,
+        smoothing_seconds: float = 0.25,
+        max_gap_seconds: float = 0.5,
+        entry_duration_seconds: float = 0.7,
+        clear_duration_seconds: float = 0.5,
+        max_events: int = 1000,
+        threshold: tuple[float, float] | None = None,
+        bounds: tuple[float, float] | None = None,
+        angular: bool = False,
+        signed_positive_only: bool = False,
+    ) -> None: ...
+    def close(self, reason: str, reset_filter: bool = False) -> None: ...
+    def reset(self) -> None: ...
+    def update(
+        self, timestamp: float, raw: float | None
+    ) -> tuple[float, str, float | None, float | None, float | None, str, str, bool]: ...
+
 def canonical_xy_px(x: float, y: float, width: int, height: int) -> tuple[float, float]: ...
 def validate_tracking_config_json(payload: str) -> str: ...
 def validate_anchors_json(
@@ -166,4 +201,51 @@ def filter_and_deduplicate_poses_json(
     duplicate_max_distance_torso_lengths: float = 0.18,
     analysis_region_json: str | None = None,
 ) -> str: ...
+def exponential_smooth_step_py(
+    prev: float | None,
+    raw: float,
+    dt: float,
+    smoothing_seconds: float,
+    angular: bool = False,
+) -> float: ...
+def smooth_series_causal_py(
+    samples: list[tuple[float, float | None]],
+    smoothing_seconds: float = 0.25,
+    max_gap_seconds: float = 0.5,
+    angular: bool = False,
+) -> list[float | None]: ...
+def smooth_series_batch_py(
+    samples: list[tuple[float, float | None]],
+    smoothing_seconds: float = 0.25,
+    max_gap_seconds: float = 0.5,
+    angular: bool = False,
+) -> list[float | None]: ...
+def estimate_baseline_py(
+    metric_id: str,
+    samples: list[tuple[float, float | None]],
+    start_timestamp: float,
+    window_duration_seconds: float = 3.0,
+    min_valid_duration_seconds: float = 2.0,
+    min_samples: int = 10,
+    max_gap_seconds: float = 0.5,
+    max_mad: float | None = None,
+    angular: bool = False,
+) -> tuple[str, float, float, float, float, int, bool]: ...
+def summarize_intervals_py(
+    samples: list[tuple[float, float | None]],
+    intervals: list[tuple[float, float]],
+    max_gap_seconds: float,
+    lower: float | None = None,
+    upper: float | None = None,
+    lower_percentile: float = 10.0,
+    upper_percentile: float = 90.0,
+    min_usable_samples: int = 2,
+) -> tuple[float, float, float, float, float, float, float, int, float, float, float]: ...
+def check_repeatability_py(
+    samples: list[tuple[float, float | None]],
+    holds: list[tuple[float, float]],
+    max_gap_seconds: float,
+    min_hold_valid_duration: float = 0.5,
+    min_hold_valid_fraction: float = 0.6,
+) -> tuple[bool, str, list[float], float | None]: ...
 def backend_info() -> tuple[str, str, str]: ...
