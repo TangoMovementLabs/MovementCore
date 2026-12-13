@@ -7,7 +7,8 @@ import threading
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, Self
+from types import MappingProxyType
+from typing import Any, Self, cast
 
 import numpy as np
 import pytest
@@ -24,6 +25,8 @@ from movement_core import (
     MetricRegistry,
     MetricValue,
     ObservationEnvelope,
+    ObservationSource,
+    PersonObservation,
     PipelineConfig,
     PoseOrigin,
     ProviderCapabilities,
@@ -580,3 +583,151 @@ def test_stage_r6_gil_released_during_rust_only_execution() -> None:
     assert len(cont_out["tracks"]) == 1500
     assert obs_ticks > 100
     assert cont_ticks > 100
+
+
+def test_stage_r6_immutable_callback_context_prevents_cross_person_contamination() -> None:
+    reg = create_default_registry()
+    opaque_token = object()
+    observations_seen: list[tuple[str, float, Any, bool, bool]] = []
+
+    def _host_dep(ctx: MetricEvaluationContext, deps: Mapping[str, MetricValue]) -> MetricValue:
+        assert isinstance(ctx.pose, MappingProxyType)
+        assert isinstance(ctx.params, MappingProxyType)
+        assert isinstance(deps, MappingProxyType)
+        if ctx.world_pose is not None:
+            assert isinstance(ctx.world_pose, MappingProxyType)
+            with pytest.raises(TypeError):
+                cast(Any, ctx.world_pose)["nose"] = ctx.world_pose["left_hip"]
+        assert ctx.params["opaque"] is opaque_token
+        with pytest.raises(TypeError):
+            cast(Any, ctx.params)["side"] = "right"
+        with pytest.raises(TypeError):
+            cast(Any, ctx.pose)["nose"] = ctx.pose["left_hip"]
+        observations_seen.append(
+            (
+                "dep",
+                ctx.pose["nose"].x,
+                ctx.params["side"],
+                ctx.params["opaque"] is opaque_token,
+                ctx.world_pose is not None,
+            )
+        )
+        return MetricValue(
+            metric_id="host_dep",
+            version="1.0",
+            unit="u",
+            value=ctx.pose["nose"].x,
+            quality=QualityResult(True, ""),
+            pose_origin=ctx.pose_origin,
+        )
+
+    def _host_consumer(
+        ctx: MetricEvaluationContext, deps: Mapping[str, MetricValue]
+    ) -> MetricValue:
+        assert isinstance(ctx.pose, MappingProxyType)
+        assert isinstance(ctx.params, MappingProxyType)
+        assert isinstance(deps, MappingProxyType)
+        if ctx.world_pose is not None:
+            assert isinstance(ctx.world_pose, MappingProxyType)
+        with pytest.raises(TypeError):
+            cast(Any, ctx.params)["side"] = "right"
+        with pytest.raises(TypeError):
+            cast(Any, deps)["head_forward"] = deps["head_forward"]
+        observations_seen.append(
+            (
+                "consumer",
+                ctx.pose["nose"].x,
+                ctx.params["side"],
+                ctx.params["opaque"] is opaque_token,
+                ctx.world_pose is not None,
+            )
+        )
+        return MetricValue(
+            metric_id="host_consumer",
+            version="1.0",
+            unit="u",
+            value=float(deps["host_dep"].value or 0.0),
+            quality=QualityResult(True, ""),
+            pose_origin=ctx.pose_origin,
+        )
+
+    reg.register(
+        MetricDefinition(
+            metric_id="host_dep",
+            version="1.0",
+            unit="u",
+            required_landmark_sets=(("nose", "left_hip"),),
+        ),
+        _host_dep,
+    )
+    reg.register(
+        MetricDefinition(
+            metric_id="host_consumer",
+            version="1.0",
+            unit="u",
+            required_landmark_sets=(("nose", "left_hip"),),
+            dependencies=("host_dep", "head_forward"),
+        ),
+        _host_consumer,
+    )
+
+    cfg = PipelineConfig(
+        session_id="imm-ctx",
+        metric_config=MetricExecutionConfig(requested_metrics=("host_consumer",)),
+        tracking_config=TrackingConfig(),
+    )
+    sess = AnalysisSession(cfg, registry=reg)
+    src = ObservationSource(
+        provider="ext", model_version="1.0", landmark_schema="compat_19", width=640, height=480
+    )
+    env = ObservationEnvelope(
+        session_id="imm-ctx",
+        timestamp_ms=0,
+        source=src,
+        persons=(
+            PersonObservation(landmarks=_pose(0.25), world_landmarks=_pose(0.25)),
+            PersonObservation(landmarks=_pose(0.75), world_landmarks=_pose(0.75)),
+        ),
+    )
+    caller_params = {"side": "left", "opaque": opaque_token}
+    can_res = sess.process_observation(env, params=caller_params)
+    assert [tr.metrics.results["host_consumer"].value for tr in can_res.tracks] == [
+        pytest.approx(0.25),
+        pytest.approx(0.75),
+    ]
+    assert observations_seen == [
+        ("dep", pytest.approx(0.25), "left", True, True),
+        ("consumer", pytest.approx(0.25), "left", True, True),
+        ("dep", pytest.approx(0.75), "left", True, True),
+        ("consumer", pytest.approx(0.75), "left", True, True),
+    ]
+
+    observations_seen.clear()
+    cont_res = sess.process_continuous_observation(
+        0.2, 640, 480, [_pose(0.25), _pose(0.75)], params=caller_params
+    )
+    assert [tr.metrics.results["host_consumer"].value for tr in cont_res.tracks] == [
+        pytest.approx(0.25),
+        pytest.approx(0.75),
+    ]
+    assert observations_seen == [
+        ("dep", pytest.approx(0.25), "left", True, False),
+        ("consumer", pytest.approx(0.25), "left", True, False),
+        ("dep", pytest.approx(0.75), "left", True, False),
+        ("consumer", pytest.approx(0.75), "left", True, False),
+    ]
+
+    observations_seen.clear()
+    direct_res = reg.execute(
+        MetricExecutionConfig(requested_metrics=("host_consumer",)),
+        _pose(0.45),
+        640,
+        480,
+        world_pose=_pose(0.45),
+        params=caller_params,
+    )
+    assert direct_res.results["host_consumer"].value == pytest.approx(0.45)
+    assert observations_seen == [
+        ("dep", pytest.approx(0.45), "left", True, True),
+        ("consumer", pytest.approx(0.45), "left", True, True),
+    ]

@@ -11,6 +11,7 @@ import json
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
+from types import MappingProxyType
 from typing import Any, Literal, NoReturn
 
 from movement_core._backend import load_native
@@ -226,7 +227,7 @@ def _invoke_host_metric(
     for wire in json.loads(deps_json):
         handle = wire["host_handle"]
         dep_map[wire["dep_id"]] = store[handle] if handle is not None else _value_from_wire(wire)
-    val = fn(ctx, dep_map)
+    val = fn(ctx, MappingProxyType(dep_map))
     if not isinstance(val, MetricValue):
         raise TypeError(f"Metric {metric_id!r} compute callable must return a MetricValue")
     store.append(val)
@@ -358,7 +359,9 @@ class MetricRegistry:
         conf_value = float(eff_conf)
         if not math.isfinite(conf_value):
             raise ValueError("confidence must be finite")
-        eff_params = dict(params) if params is not None else {}
+        eff_params = MappingProxyType(dict(params) if params is not None else {})
+        pose_ro = MappingProxyType(dict(pose))
+        world_pose_ro = None if world_pose is None else MappingProxyType(dict(world_pose))
         side = eff_params.get("side")
         preferred_side = side if isinstance(side, str) and side in ("left", "right") else None
         explicit_origin: str | None = None
@@ -391,8 +394,8 @@ class MetricRegistry:
         def _dispatch(metric_id: str, ctx_json: str, deps_json: str) -> str:
             return _invoke_host_metric(
                 callbacks,
-                pose,
-                world_pose,
+                pose_ro,
+                world_pose_ro,
                 eff_params,
                 store,
                 metric_id,

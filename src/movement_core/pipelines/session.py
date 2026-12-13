@@ -367,15 +367,19 @@ class AnalysisSession:
         params: Mapping[str, Any] | None,
         invoke: Callable[[Callable[[int, str, str, str], str]], str],
     ) -> FrameAnalysisResult:
-        eff_params = dict(params) if params is not None else {}
+        eff_params = MappingProxyType(dict(params) if params is not None else {})
+        ro_poses = tuple(MappingProxyType(dict(p)) for p in poses)
+        ro_world_poses = tuple(
+            None if wp is None else MappingProxyType(dict(wp)) for wp in world_poses
+        )
         store: list[MetricValue] = []
         callbacks = dict(self._registry._callbacks)
 
         def _dispatch(orig_idx: int, metric_id: str, ctx_json: str, deps_json: str) -> str:
             return _invoke_host_metric(
                 callbacks,
-                poses[orig_idx],
-                world_poses[orig_idx],
+                ro_poses[orig_idx],
+                ro_world_poses[orig_idx],
                 eff_params,
                 store,
                 metric_id,
