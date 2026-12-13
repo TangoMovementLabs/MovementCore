@@ -1248,6 +1248,73 @@ pub fn validate_anchors(
     validate_anchors_inner(anchors)
 }
 
+#[derive(Debug, Clone)]
+struct DequeUndo<T> {
+    orig_remaining: usize,
+    pushed_live: usize,
+    evicted_orig: Vec<T>,
+}
+
+impl<T> DequeUndo<T> {
+    fn new(orig_len: usize) -> Self {
+        Self {
+            orig_remaining: orig_len,
+            pushed_live: 0,
+            evicted_orig: Vec::new(),
+        }
+    }
+
+    fn push_bounded(&mut self, buf: &mut VecDeque<T>, item: T, cap: Option<usize>) {
+        if let Some(limit) = cap {
+            if limit == 0 {
+                while let Some(old) = buf.pop_front() {
+                    if self.orig_remaining > 0 {
+                        self.orig_remaining -= 1;
+                        self.evicted_orig.push(old);
+                    } else {
+                        self.pushed_live = self.pushed_live.saturating_sub(1);
+                    }
+                }
+                return;
+            }
+            while buf.len() >= limit {
+                if let Some(old) = buf.pop_front() {
+                    if self.orig_remaining > 0 {
+                        self.orig_remaining -= 1;
+                        self.evicted_orig.push(old);
+                    } else {
+                        self.pushed_live = self.pushed_live.saturating_sub(1);
+                    }
+                }
+            }
+        }
+        buf.push_back(item);
+        self.pushed_live += 1;
+    }
+
+    fn rollback(self, buf: &mut VecDeque<T>) {
+        for _ in 0..self.pushed_live {
+            buf.pop_back();
+        }
+        for old in self.evicted_orig.into_iter().rev() {
+            buf.push_front(old);
+        }
+    }
+}
+
+fn push_bounded_tracked<T>(
+    buf: &mut VecDeque<T>,
+    undo: Option<&mut DequeUndo<T>>,
+    item: T,
+    cap: Option<usize>,
+) {
+    if let Some(u) = undo {
+        u.push_bounded(buf, item, cap);
+    } else {
+        push_bounded(buf, item, cap);
+    }
+}
+
 fn push_bounded<T>(buf: &mut VecDeque<T>, item: T, cap: Option<usize>) {
     if let Some(limit) = cap {
         if limit == 0 {
@@ -1295,6 +1362,7 @@ pub struct SessionTracker {
     frames: VecDeque<TrackedFrame>,
     diagnostics: VecDeque<Map<String, Value>>,
     traces: VecDeque<AssignmentTrace>,
+    active_tx: Option<TrackerTx>,
 }
 
 impl SessionTracker {
@@ -1330,6 +1398,7 @@ impl SessionTracker {
             frames: VecDeque::new(),
             diagnostics: VecDeque::new(),
             traces: VecDeque::new(),
+            active_tx: None,
         })
     }
 
@@ -1425,7 +1494,8 @@ impl SessionTracker {
             }
         }
         let cap = self.config.max_history_frames;
-        push_bounded(&mut self.terminated_ids, st.track_id, cap);
+        let undo = self.active_tx.as_mut().map(|tx| &mut tx.terminated_ids);
+        push_bounded_tracked(&mut self.terminated_ids, undo, st.track_id, cap);
     }
 
     fn terminate_all_active(&mut self, reason: &str) {
@@ -2242,11 +2312,18 @@ impl SessionTracker {
         };
 
         let cap = self.config.max_history_frames;
-        push_bounded(&mut self.frames, frame.clone(), cap);
-        for d in frame_diags {
-            push_bounded(&mut self.diagnostics, d, cap);
+        {
+            let frames_undo = self.active_tx.as_mut().map(|tx| &mut tx.frames);
+            push_bounded_tracked(&mut self.frames, frames_undo, frame.clone(), cap);
         }
-        push_bounded(&mut self.traces, trace, cap);
+        for d in frame_diags {
+            let diag_undo = self.active_tx.as_mut().map(|tx| &mut tx.diagnostics);
+            push_bounded_tracked(&mut self.diagnostics, diag_undo, d, cap);
+        }
+        {
+            let trace_undo = self.active_tx.as_mut().map(|tx| &mut tx.traces);
+            push_bounded_tracked(&mut self.traces, trace_undo, trace, cap);
+        }
         Ok(frame)
     }
 
@@ -2275,80 +2352,61 @@ impl SessionTracker {
         )
     }
 
-    /// Capture an O(1)-frame rollback snapshot prior to executing downstream metric callbacks.
-    pub(crate) fn snapshot_for_rollback(&self) -> TrackerRollback {
-        let cap = self.config.max_history_frames.unwrap_or(usize::MAX);
-        TrackerRollback {
+    /// Begin an O(delta)-history transaction prior to processing one frame and downstream callbacks.
+    pub(crate) fn begin_rollback_tx(&mut self) {
+        self.active_tx = Some(TrackerTx {
             pending_anchors: self.pending_anchors.clone(),
             next_track_seq: self.next_track_seq,
             active_tracks: self.active_tracks.clone(),
             slot_to_track: self.slot_to_track.clone(),
-            terminated_ids: self.terminated_ids.clone(),
             has_seen_any_track: self.has_seen_any_track,
             cut_blocked_slots: self.cut_blocked_slots.clone(),
             prev_ts: self.prev_ts,
-            frames_len: self.frames.len(),
-            evicted_frame: if self.frames.len() >= cap {
-                self.frames.front().cloned()
-            } else {
-                None
-            },
-            diagnostics: self.diagnostics.clone(),
-            traces_len: self.traces.len(),
-            evicted_trace: if self.traces.len() >= cap {
-                self.traces.front().cloned()
-            } else {
-                None
-            },
-        }
+            terminated_ids: DequeUndo::new(self.terminated_ids.len()),
+            frames: DequeUndo::new(self.frames.len()),
+            diagnostics: DequeUndo::new(self.diagnostics.len()),
+            traces: DequeUndo::new(self.traces.len()),
+        });
+    }
+
+    /// Commit the active transaction cleanly once all downstream per-frame operations succeed.
+    pub(crate) fn commit_rollback_tx(&mut self) {
+        self.active_tx = None;
     }
 
     /// Restore tracker state cleanly when a downstream per-frame operation fails mid-frame.
-    pub(crate) fn restore_rollback(&mut self, snap: TrackerRollback) {
-        self.pending_anchors = snap.pending_anchors;
-        self.next_track_seq = snap.next_track_seq;
-        self.active_tracks = snap.active_tracks;
-        self.slot_to_track = snap.slot_to_track;
-        self.terminated_ids = snap.terminated_ids;
-        self.has_seen_any_track = snap.has_seen_any_track;
-        self.cut_blocked_slots = snap.cut_blocked_slots;
-        self.prev_ts = snap.prev_ts;
-        self.diagnostics = snap.diagnostics;
-        if let Some(front) = snap.evicted_frame {
-            self.frames.pop_back();
-            if self.frames.len() < snap.frames_len {
-                self.frames.push_front(front);
-            }
-        } else {
-            self.frames.truncate(snap.frames_len);
-        }
-        if let Some(front) = snap.evicted_trace {
-            self.traces.pop_back();
-            if self.traces.len() < snap.traces_len {
-                self.traces.push_front(front);
-            }
-        } else {
-            self.traces.truncate(snap.traces_len);
-        }
+    pub(crate) fn rollback_tx(&mut self) {
+        let Some(tx) = self.active_tx.take() else {
+            return;
+        };
+        self.pending_anchors = tx.pending_anchors;
+        self.next_track_seq = tx.next_track_seq;
+        self.active_tracks = tx.active_tracks;
+        self.slot_to_track = tx.slot_to_track;
+        self.has_seen_any_track = tx.has_seen_any_track;
+        self.cut_blocked_slots = tx.cut_blocked_slots;
+        self.prev_ts = tx.prev_ts;
+        tx.terminated_ids.rollback(&mut self.terminated_ids);
+        tx.frames.rollback(&mut self.frames);
+        tx.diagnostics.rollback(&mut self.diagnostics);
+        tx.traces.rollback(&mut self.traces);
     }
 }
 
-/// Snapshot enabling atomic rollback of a single [`SessionTracker`] step.
+/// Delta transaction enabling O(per-frame delta) rollback of a [`SessionTracker`] step.
 #[derive(Debug, Clone)]
-pub(crate) struct TrackerRollback {
+struct TrackerTx {
     pending_anchors: Vec<TrackAnchor>,
     next_track_seq: u64,
     active_tracks: Vec<TrackState>,
     slot_to_track: BTreeMap<String, String>,
-    terminated_ids: VecDeque<String>,
     has_seen_any_track: bool,
     cut_blocked_slots: BTreeSet<String>,
     prev_ts: Option<f64>,
-    frames_len: usize,
-    evicted_frame: Option<TrackedFrame>,
-    diagnostics: VecDeque<Map<String, Value>>,
-    traces_len: usize,
-    evicted_trace: Option<AssignmentTrace>,
+    terminated_ids: DequeUndo<String>,
+    frames: DequeUndo<TrackedFrame>,
+    diagnostics: DequeUndo<Map<String, Value>>,
+    traces: DequeUndo<AssignmentTrace>,
 }
 
 /// Track persistent identities across an ordered sequence of `(frame_index, FrameObservation)`.
@@ -2555,5 +2613,119 @@ mod tests {
         assert_eq!(cut_ok.slot_map.get("A").map(String::as_str), Some("t003"));
         assert_eq!(cut_ok.slot_map.get("B").map(String::as_str), Some("t004"));
         assert_eq!(tr.terminated_track_ids(), vec!["t001", "t002"]);
+    }
+
+    #[test]
+    fn tx_rollback_preserves_exact_deques_across_caps_and_unbounded_churn() {
+        for cap in [None, Some(2), Some(1), Some(0)] {
+            let cfg = TrackingConfig {
+                max_history_frames: cap,
+                ..TrackingConfig::default()
+            };
+            let mut tr = SessionTracker::new("tx-cap", cfg, &[]).expect("init");
+            let p_pair = FrameObservation {
+                timestamp: 0.0,
+                width: 640,
+                height: 480,
+                poses: vec![
+                    sample_pose(0.25, 0.50, 0.24, PoseOrigin::Detected),
+                    sample_pose(0.75, 0.50, 0.24, PoseOrigin::Detected),
+                ],
+                world_poses: Vec::new(),
+                pose_origins: Vec::new(),
+            };
+            tr.process_observation(0, &p_pair, None, &[]).expect("f0");
+            // Frame 1 at +2.0s triggers shot_cut -> terminates t001 & t002 + emits diagnostic.
+            let p_cut1 = FrameObservation {
+                timestamp: 2.0,
+                width: 640,
+                height: 480,
+                poses: vec![
+                    sample_pose(0.25, 0.50, 0.24, PoseOrigin::Detected),
+                    sample_pose(0.75, 0.50, 0.24, PoseOrigin::Detected),
+                ],
+                world_poses: Vec::new(),
+                pose_origins: Vec::new(),
+            };
+            tr.process_observation(1, &p_cut1, None, &[]).expect("f1");
+
+            let before_terminated = tr.terminated_track_ids();
+            let before_active = tr.active_track_ids();
+            let before_diags = tr.diagnostics();
+            let before_traces = tr.traces();
+            let before_result = tr.result();
+
+            tr.begin_rollback_tx();
+            let p_cut2 = FrameObservation {
+                timestamp: 4.0,
+                width: 640,
+                height: 480,
+                poses: vec![
+                    sample_pose(0.25, 0.50, 0.24, PoseOrigin::Detected),
+                    sample_pose(0.75, 0.50, 0.24, PoseOrigin::Detected),
+                ],
+                world_poses: Vec::new(),
+                pose_origins: Vec::new(),
+            };
+            tr.process_observation(2, &p_cut2, None, &[]).expect("f2");
+            tr.rollback_tx();
+
+            assert_eq!(tr.terminated_track_ids(), before_terminated);
+            assert_eq!(tr.active_track_ids(), before_active);
+            assert_eq!(tr.diagnostics(), before_diags);
+            assert_eq!(tr.traces(), before_traces);
+            assert_eq!(tr.result().frames.len(), before_result.frames.len());
+        }
+
+        // Unbounded churn regression: > 2,000 terminated tracks under max_history_frames=None,
+        // then rollback a multi-termination frame cleanly.
+        let cfg_unbounded = TrackingConfig {
+            max_history_frames: None,
+            ..TrackingConfig::default()
+        };
+        let mut churn = SessionTracker::new("tx-churn", cfg_unbounded, &[]).expect("init");
+        for step in 0_i64..1050 {
+            let obs = FrameObservation {
+                timestamp: (step as f64) * 2.0,
+                width: 640,
+                height: 480,
+                poses: vec![
+                    sample_pose(0.25, 0.50, 0.24, PoseOrigin::Detected),
+                    sample_pose(0.75, 0.50, 0.24, PoseOrigin::Detected),
+                ],
+                world_poses: Vec::new(),
+                pose_origins: Vec::new(),
+            };
+            churn
+                .process_observation(step, &obs, None, &[])
+                .expect("step");
+        }
+        let term_before = churn.terminated_track_ids();
+        assert!(term_before.len() >= 2000);
+        let frames_before = churn.result().frames.len();
+        let diags_before = churn.diagnostics().len();
+
+        churn.begin_rollback_tx();
+        let extra = FrameObservation {
+            timestamp: 1050.0 * 2.0,
+            width: 640,
+            height: 480,
+            poses: vec![
+                sample_pose(0.25, 0.50, 0.24, PoseOrigin::Detected),
+                sample_pose(0.75, 0.50, 0.24, PoseOrigin::Detected),
+            ],
+            world_poses: Vec::new(),
+            pose_origins: Vec::new(),
+        };
+        churn
+            .process_observation(1050, &extra, None, &[])
+            .expect("extra");
+        assert!(churn.terminated_track_ids().len() > term_before.len());
+        churn.rollback_tx();
+
+        assert_eq!(churn.terminated_track_ids().len(), term_before.len());
+        assert_eq!(churn.terminated_track_ids(), term_before);
+        assert_eq!(churn.result().frames.len(), frames_before);
+        assert_eq!(churn.diagnostics().len(), diags_before);
     }
 }

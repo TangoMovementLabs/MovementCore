@@ -475,6 +475,12 @@ def test_policy_routing_namespace_isolation_non_pulling_cancel_and_loss_lru() ->
 
     # Also reject conflicting future anchor on an external-only frame before mutating session state.
     ext_only_sess = AnalysisSession(mix3_cfg, anchors=[ctor_f1])
+    ext_only_env = ObservationEnvelope(
+        session_id="mix3",
+        timestamp_ms=0,
+        source=src,
+        persons=reassoc_env.persons,
+    )
     with pytest.raises(ValueError, match="Contradictory anchors"):
-        ext_only_sess.process_observation(reassoc_env, anchors=[conflict_f1])
+        ext_only_sess.process_observation(ext_only_env, anchors=[conflict_f1])
     assert ext_only_sess.history == ()

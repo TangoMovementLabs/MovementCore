@@ -22,9 +22,7 @@ use crate::metrics::{
 use crate::temporal::{
     TemporalConfig, TemporalEvaluator, TemporalEvent, TemporalSample, TemporalThreshold,
 };
-use crate::tracking::{
-    SessionTracker, TrackAnchor, TrackerRollback, TrackingConfig, validate_anchors,
-};
+use crate::tracking::{SessionTracker, TrackAnchor, TrackingConfig, validate_anchors};
 
 const DEFAULT_TEMPORAL_EVENT_CAP: usize = 1000;
 const ANCHOR_TIME_TOLERANCE_SECONDS: f64 = 0.15;
@@ -622,6 +620,12 @@ impl AnalysisSession {
                 "AnalysisSession is closed".to_owned(),
             ));
         }
+        if envelope.session_id != self.config.session_id {
+            return Err(PipelineError::ContractValidation(format!(
+                "ObservationEnvelope.session_id {:?} does not match AnalysisSession session_id {:?}",
+                envelope.session_id, self.config.session_id
+            )));
+        }
         if envelope.coordinate_system == CoordinateSystem::WorldPersonLocal {
             return Err(PipelineError::ContractValidation(
                 "coordinate_system 'world_person_local' is unsupported in AnalysisSession"
@@ -672,7 +676,7 @@ impl AnalysisSession {
         let mut items: Vec<FrameItem> = Vec::new();
         let mut unlabelled_indices: Vec<usize> = Vec::new();
         let mut pending_after_frame: Option<Vec<TrackAnchor>> = None;
-        let mut tracker_rollback: Option<TrackerRollback> = None;
+        let mut tracker_tx_started = false;
 
         if self.tracker.is_some() {
             let max_hist_frames = self
@@ -793,13 +797,20 @@ impl AnalysisSession {
                     pose_origins: sub_origins,
                 };
                 if let Some(ref mut tracker) = self.tracker {
-                    tracker_rollback = Some(tracker.snapshot_for_rollback());
-                    let tracked = tracker.process_observation(
+                    tracker.begin_rollback_tx();
+                    tracker_tx_started = true;
+                    let tracked = match tracker.process_observation(
                         self.frame_index,
                         &tracker_frame,
                         None,
                         &mapped_due,
-                    )?;
+                    ) {
+                        Ok(frame) => frame,
+                        Err(err) => {
+                            tracker.rollback_tx();
+                            return Err(PipelineError::from(err));
+                        }
+                    };
                     let manual_slots: BTreeSet<String> = tracked
                         .tracks
                         .iter()
@@ -932,8 +943,10 @@ impl AnalysisSession {
             ) {
                 Ok(res) => executed.push(res),
                 Err(err) => {
-                    if let (Some(tracker), Some(snap)) = (&mut self.tracker, tracker_rollback) {
-                        tracker.restore_rollback(snap);
+                    if tracker_tx_started {
+                        if let Some(ref mut tracker) = self.tracker {
+                            tracker.rollback_tx();
+                        }
                     }
                     return Err(PipelineError::Metric(err));
                 }
@@ -961,7 +974,14 @@ impl AnalysisSession {
             if !observed_keys.contains(&key) {
                 if let Some(eval_list) = self.evaluator_maps.get_mut(&key) {
                     for (_, evaluator) in eval_list.iter_mut() {
-                        evaluator.update(timestamp, None)?;
+                        if let Err(err) = evaluator.update(timestamp, None) {
+                            if tracker_tx_started {
+                                if let Some(ref mut tracker) = self.tracker {
+                                    tracker.rollback_tx();
+                                }
+                            }
+                            return Err(PipelineError::from(err));
+                        }
                     }
                 }
             }
@@ -974,7 +994,17 @@ impl AnalysisSession {
             let mut temporal_out: BTreeMap<String, TemporalSample> = BTreeMap::new();
             for (mid, evaluator) in eval_list.iter_mut() {
                 let raw_val = extract_temporal_input(&metric_res, mid, display_only);
-                let sample = evaluator.update(timestamp, raw_val)?;
+                let sample = match evaluator.update(timestamp, raw_val) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        if tracker_tx_started {
+                            if let Some(ref mut tracker) = self.tracker {
+                                tracker.rollback_tx();
+                            }
+                        }
+                        return Err(PipelineError::from(err));
+                    }
+                };
                 temporal_out.insert(mid.clone(), sample);
             }
             track_results.push(TrackAnalysisResult {
@@ -987,6 +1017,12 @@ impl AnalysisSession {
                 temporal: temporal_out,
                 display_only,
             });
+        }
+
+        if tracker_tx_started {
+            if let Some(ref mut tracker) = self.tracker {
+                tracker.commit_rollback_tx();
+            }
         }
 
         if let Some(next_pending) = pending_after_frame {
@@ -1092,6 +1128,13 @@ impl AnalysisSession {
             executed.push((idx, pose_origin, metric_res));
         }
 
+        let mut lost_real_ids: Vec<String> = self
+            .active_track_keys
+            .iter()
+            .map(|(_, _, tid)| tid.clone())
+            .collect();
+        lost_real_ids.sort();
+
         let observed_keys: BTreeSet<EvalKey> = (0..poses.len())
             .map(|index| EvalKey::Slot { index })
             .collect();
@@ -1132,6 +1175,7 @@ impl AnalysisSession {
             });
         }
 
+        self.active_track_keys.clear();
         self.last_timestamp = Some(timestamp);
         let frame_result = FrameAnalysisResult {
             session_id: self.config.session_id.clone(),
@@ -1140,7 +1184,7 @@ impl AnalysisSession {
             width,
             height,
             tracks: track_results,
-            lost_track_ids: Vec::new(),
+            lost_track_ids: lost_real_ids,
             cancelled: false,
             error: None,
         };
@@ -1649,5 +1693,115 @@ mod tests {
             .unwrap();
         assert_eq!(recovered.tracks[0].track_id.as_deref(), Some("t001"));
         assert_eq!(recovered.frame_index, 1);
+    }
+
+    #[test]
+    fn mismatched_envelope_session_id_is_rejected_before_host_callbacks_or_mutation() {
+        let mut reg = MetricRegistry::with_builtins();
+        reg.register_host(
+            MetricDefinition {
+                metric_id: "host_m".to_owned(),
+                version: "1.0".to_owned(),
+                unit: "u".to_owned(),
+                coordinate_system: "image_normalized".to_owned(),
+                required_landmark_sets: vec![vec!["nose".to_owned()]],
+                dependencies: Vec::new(),
+                intermediate: false,
+                description: "host".to_owned(),
+                validity_policy: crate::metrics::MetricValidityPolicy::default(),
+            },
+            false,
+        )
+        .unwrap();
+
+        let mut cfg = PipelineConfig {
+            session_id: "sess-A".to_owned(),
+            tracking_config: Some(TrackingConfig::default()),
+            ..PipelineConfig::default()
+        };
+        cfg.metric_config.requested_metrics = vec!["host_m".to_owned()];
+
+        let mut sess = AnalysisSession::new(cfg, reg, &[]).unwrap();
+        let mut host = FailSecondHost { calls: 0 };
+        let wrong_env = make_envelope(
+            "sess-B",
+            0,
+            vec![PersonObservation {
+                track_id: None,
+                detection_id: None,
+                identity: IdentityRecord::default(),
+                pose_origin: PoseOrigin::Detected,
+                landmarks: sample_pose(0.3, 0.0),
+                world_landmarks: None,
+            }],
+        );
+        let err = sess
+            .process_observation_envelope(&wrong_env, &[], None, &mut host)
+            .unwrap_err();
+        assert!(matches!(err, PipelineError::ContractValidation(_)));
+        assert_eq!(host.calls, 0);
+        assert_eq!(sess.frame_index(), 0);
+        assert_eq!(sess.last_timestamp(), None);
+        assert!(sess.history().is_empty());
+
+        let right_env = make_envelope(
+            "sess-A",
+            0,
+            vec![PersonObservation {
+                track_id: None,
+                detection_id: None,
+                identity: IdentityRecord::default(),
+                pose_origin: PoseOrigin::Detected,
+                landmarks: sample_pose(0.3, 0.0),
+                world_landmarks: None,
+            }],
+        );
+        let ok = sess
+            .process_observation_envelope(&right_env, &[], None, &mut host)
+            .unwrap();
+        assert_eq!(host.calls, 1);
+        assert_eq!(ok.tracks[0].track_id.as_deref(), Some("t001"));
+        assert_eq!(sess.history().len(), 1);
+    }
+
+    #[test]
+    fn mixed_canonical_and_continuous_paths_report_track_loss_immediately() {
+        let mut cfg = PipelineConfig {
+            session_id: "mixed-loss".to_owned(),
+            tracking_config: Some(TrackingConfig::default()),
+            ..PipelineConfig::default()
+        };
+        cfg.metric_config.requested_metrics = vec!["head_forward".to_owned()];
+
+        let mut sess = AnalysisSession::new(cfg, MetricRegistry::with_builtins(), &[]).unwrap();
+        let mut noop = NoPipelineHost;
+        let f0 = make_envelope(
+            "mixed-loss",
+            0,
+            vec![PersonObservation {
+                track_id: None,
+                detection_id: None,
+                identity: IdentityRecord::default(),
+                pose_origin: PoseOrigin::Detected,
+                landmarks: sample_pose(0.3, 0.15),
+                world_landmarks: None,
+            }],
+        );
+        let r0 = sess
+            .process_observation_envelope(&f0, &[], None, &mut noop)
+            .unwrap();
+        assert_eq!(r0.tracks[0].track_id.as_deref(), Some("t001"));
+        assert!(r0.lost_track_ids.is_empty());
+
+        let r1 = sess
+            .process_continuous_observation(0.2, 640, 480, &[], None, &mut noop)
+            .unwrap();
+        assert_eq!(r1.lost_track_ids, vec!["t001".to_owned()]);
+
+        let f2 = make_envelope("mixed-loss", 400, Vec::new());
+        let r2 = sess
+            .process_observation_envelope(&f2, &[], None, &mut noop)
+            .unwrap();
+        assert!(r2.lost_track_ids.is_empty());
     }
 }

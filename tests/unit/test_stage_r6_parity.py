@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import threading
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -13,6 +15,7 @@ import pytest
 from movement_core import (
     LANDMARK_PROFILE_COMPAT_19,
     AnalysisSession,
+    ContractValidationError,
     FrameObservation,
     Landmark,
     MetricDefinition,
@@ -25,12 +28,15 @@ from movement_core import (
     PoseOrigin,
     ProviderCapabilities,
     QualityResult,
+    SessionTracker,
     TemporalConfig,
     TemporalThreshold,
     TrackingConfig,
     create_default_registry,
     engine_backend,
     frame_observation_to_envelope,
+    observation_to_dict,
+    observation_to_json,
 )
 from movement_core._backend import load_native
 
@@ -372,3 +378,205 @@ def test_stage_r6_atomic_error_rollback_reentrancy_caps_and_threads() -> None:
     with ThreadPoolExecutor(max_workers=3) as pool:
         parallel = list(pool.map(_run_stream, [0.05, 0.15, 0.25]))
     assert parallel == serial
+
+
+def test_stage_r6_cross_session_envelope_rejected_atomically() -> None:
+    reg = create_default_registry()
+    callback_calls = 0
+
+    def _host_count(
+        ctx: MetricEvaluationContext, deps: Mapping[str, MetricValue]
+    ) -> MetricValue:
+        nonlocal callback_calls
+        callback_calls += 1
+        return MetricValue(
+            metric_id="host_count",
+            version="1.0",
+            unit="u",
+            value=ctx.pose["nose"].x,
+            quality=QualityResult(True, ""),
+            pose_origin=ctx.pose_origin,
+        )
+
+    reg.register(
+        MetricDefinition(
+            metric_id="host_count",
+            version="1.0",
+            unit="u",
+            required_landmark_sets=(("nose",),),
+        ),
+        _host_count,
+    )
+    cfg = PipelineConfig(
+        session_id="sess-A",
+        metric_config=MetricExecutionConfig(requested_metrics=("host_count",)),
+        tracking_config=TrackingConfig(),
+        temporal_configs={"host_count": TemporalConfig(entry_duration_seconds=0.0)},
+        temporal_thresholds={"host_count": TemporalThreshold(entry=0.1, clear=0.05)},
+        temporal_baselines={"host_count": 0.0},
+    )
+    sess = AnalysisSession(cfg, registry=reg)
+
+    wrong_env = frame_observation_to_envelope(
+        FrameObservation(0.0, 640, 480, [_pose(0.35)]),
+        session_id="sess-B",
+    )
+    wrong_json = observation_to_json(wrong_env)
+    wrong_dict = observation_to_dict(wrong_env)
+
+    for payload in (wrong_env, wrong_json, wrong_dict):
+        with pytest.raises(ContractValidationError, match="session_id"):
+            sess.process_observation(payload)
+        assert callback_calls == 0
+        assert sess.frame_index == 0
+        assert sess.last_timestamp is None
+        assert sess.history == ()
+        assert sess.events() == ()
+
+    right_env = frame_observation_to_envelope(
+        FrameObservation(0.0, 640, 480, [_pose(0.35)]),
+        session_id="sess-A",
+    )
+    ok = sess.process_observation(right_env)
+    assert callback_calls == 1
+    assert ok.session_id == "sess-A"
+    assert ok.frame_index == 0
+    assert ok.tracks[0].track_id == "t001"
+    assert len(sess.history) == 1
+    assert len(sess.events()) == 1
+
+
+def test_stage_r6_huge_caps_including_tracking_and_zero_none_semantics() -> None:
+    huge_tc = TrackingConfig(max_history_frames=10**30)
+    assert huge_tc.max_history_frames == 10**30
+    assert SessionTracker.validate_anchors([], max_history_frames=10**30) == []
+
+    # Preserve None (unbounded) and 0 (retains zero frames) tracking semantics.
+    tr_zero = SessionTracker("tr-zero", TrackingConfig(max_history_frames=0))
+    tr_zero.process_observation(0, FrameObservation(0.0, 640, 480, [_pose(0.30)]))
+    tr_zero.process_observation(1, FrameObservation(0.2, 640, 480, [_pose(0.31)]))
+    assert len(tr_zero.result().frames) == 0
+
+    tr_none = SessionTracker("tr-none", TrackingConfig(max_history_frames=None))
+    tr_none.process_observation(0, FrameObservation(0.0, 640, 480, [_pose(0.30)]))
+    tr_none.process_observation(1, FrameObservation(0.2, 640, 480, [_pose(0.31)]))
+    assert len(tr_none.result().frames) == 2
+
+    all_huge_cfg = PipelineConfig(
+        session_id="all-huge",
+        metric_config=MetricExecutionConfig(requested_metrics=("head_forward",)),
+        tracking_config=huge_tc,
+        temporal_configs={"head_forward": TemporalConfig(max_events=10**30)},
+        max_history=10**30,
+        max_track_evaluators=10**30,
+    )
+    sess = AnalysisSession(all_huge_cfg)
+    r0 = sess.process_observation(FrameObservation(0.0, 640, 480, [_pose(0.30)]))
+    r1 = sess.process_observation(FrameObservation(0.2, 640, 480, [_pose(0.31)]))
+    assert r0.tracks[0].track_id == "t001"
+    assert r1.tracks[0].track_id == "t001"
+    assert len(sess.history) == 2
+
+
+def test_stage_r6_mixed_observation_paths_report_track_loss_immediately() -> None:
+    cfg = PipelineConfig(
+        session_id="mixed-loss",
+        metric_config=MetricExecutionConfig(requested_metrics=("head_forward",)),
+        tracking_config=TrackingConfig(),
+        temporal_configs={
+            "head_forward": TemporalConfig(entry_duration_seconds=0.0, clear_duration_seconds=0.0)
+        },
+        temporal_thresholds={"head_forward": TemporalThreshold(entry=0.10, clear=0.05)},
+        temporal_baselines={"head_forward": 0.0},
+    )
+    sess = AnalysisSession(cfg)
+
+    r0 = sess.process_observation(FrameObservation(0.0, 640, 480, [_pose(0.30, head_offset=0.15)]))
+    assert [tr.track_id for tr in r0.tracks] == ["t001"]
+    assert r0.lost_track_ids == ()
+
+    r1 = sess.process_continuous_observation(0.2, 640, 480, [])
+    assert r1.lost_track_ids == ("t001",)
+    assert sess.events("t001", track_namespace="mixed-loss")[-1].end_reason == "tracking_lost"
+
+    r2 = sess.process_observation(FrameObservation(0.4, 640, 480, []))
+    assert r2.lost_track_ids == ()
+
+    # Also verify canonical -> continuous(with slot poses) -> empty canonical clears active tracker key on step 1.
+    sess2 = AnalysisSession(cfg)
+    s0 = sess2.process_observation(FrameObservation(0.0, 640, 480, [_pose(0.30, head_offset=0.15)]))
+    assert [tr.track_id for tr in s0.tracks] == ["t001"]
+    s1 = sess2.process_continuous_observation(0.2, 640, 480, [_pose(0.60, head_offset=0.0)])
+    assert s1.lost_track_ids == ("t001",)
+    assert [tr.track_id for tr in s1.tracks] == [None]
+    s2 = sess2.process_observation(FrameObservation(0.4, 640, 480, []))
+    assert s2.lost_track_ids == ()
+
+
+def test_stage_r6_gil_released_during_rust_only_execution() -> None:
+    cfg = PipelineConfig(
+        session_id="gil-release",
+        metric_config=MetricExecutionConfig(
+            requested_metrics=("head_forward", "trunk_inclination")
+        ),
+        tracking_config=None,
+    )
+    sess = AnalysisSession(cfg)
+    poses = [_pose(0.1 + 0.0005 * i, head_offset=0.08) for i in range(1500)]
+    env_json = observation_to_json(
+        frame_observation_to_envelope(FrameObservation(0.0, 640, 480, poses), session_id="gil-release")
+    )
+    poses_json = json.dumps(
+        [
+            {
+                name: {
+                    "x": lm.x,
+                    "y": lm.y,
+                    "visibility": lm.visibility,
+                    "presence": lm.presence,
+                    "z": lm.z,
+                    "origin": lm.origin,
+                }
+                for name, lm in pose.items()
+            }
+            for pose in poses
+        ]
+    )
+
+    ticks = 0
+    started = threading.Event()
+    stop = threading.Event()
+
+    def _spinner() -> None:
+        nonlocal ticks
+        started.set()
+        while not stop.is_set():
+            ticks += 1
+
+    thread = threading.Thread(target=_spinner, daemon=True)
+    thread.start()
+    assert started.wait(timeout=2.0)
+
+    def _noop_dispatch(idx: int, mid: str, ctx_json: str, deps_json: str) -> str:
+        raise AssertionError("builtin metrics should not invoke host callback")
+
+    try:
+        b_obs = ticks
+        obs_out = json.loads(
+            sess._native.process_observation_json(env_json, "[]", None, _noop_dispatch)
+        )
+        obs_ticks = ticks - b_obs
+
+        b_cont = ticks
+        cont_out = json.loads(
+            sess._native.process_continuous_json(0.2, 640, 480, poses_json, None, _noop_dispatch)
+        )
+        cont_ticks = ticks - b_cont
+    finally:
+        stop.set()
+        thread.join(timeout=2.0)
+
+    assert len(obs_out["tracks"]) == 1500
+    assert len(cont_out["tracks"]) == 1500
+    assert obs_ticks > 100
+    assert cont_ticks > 100
