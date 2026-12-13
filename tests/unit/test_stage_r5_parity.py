@@ -337,3 +337,61 @@ def test_stage_r5_calibration_qa_regressions() -> None:
             start_timestamp=0.0,
             config=BaselineConfig(min_samples=10**40),
         )
+
+    # P2-06: extreme angular inputs wrap modulo 360 before unwrapping and respect max_mad.
+    ang2 = estimate_baseline(
+        "m",
+        [(0.0, 1e308), (0.5, -1e308)],
+        start_timestamp=0.0,
+        config=BaselineConfig(
+            angular=True,
+            min_samples=2,
+            min_valid_duration_seconds=0.25,
+            max_mad=None,
+        ),
+    )
+    assert math.isfinite(ang2.baseline)
+    assert math.isfinite(ang2.mad) and ang2.mad > 0.0
+
+    ang3_samples = [(0.0, 1e308), (0.25, -1e308), (0.5, 0.0)]
+    ang3 = estimate_baseline(
+        "m",
+        ang3_samples,
+        start_timestamp=0.0,
+        config=BaselineConfig(
+            angular=True,
+            min_samples=2,
+            min_valid_duration_seconds=0.25,
+            max_mad=None,
+        ),
+    )
+    assert math.isfinite(ang3.baseline)
+    assert math.isfinite(ang3.mad) and ang3.mad > 0.0
+    with pytest.raises(ValueError, match=r"Calibration rejected: unstable m"):
+        estimate_baseline(
+            "m",
+            ang3_samples,
+            start_timestamp=0.0,
+            config=BaselineConfig(
+                angular=True,
+                min_samples=2,
+                min_valid_duration_seconds=0.25,
+                max_mad=0.0,
+            ),
+        )
+
+    # P3-04: configured duration formatting preserves exact Python str(min_valid_duration_seconds).
+    for dur, expected_text in (
+        (2, "need 2s and 10"),
+        (2.0, "need 2.0s and 10"),
+        (1e-5, "need 1e-05s and 10"),
+        (1e20, "need 1e+20s and 10"),
+    ):
+        with pytest.raises(ValueError) as exc_info:
+            estimate_baseline(
+                "m",
+                [],
+                start_timestamp=0.0,
+                config=BaselineConfig(min_valid_duration_seconds=dur),
+            )
+        assert expected_text in str(exc_info.value)

@@ -114,11 +114,12 @@ def estimate_baseline(
             bool(cfg.angular),
         )
     except ValueError as error:
-        if cfg.min_samples > _i64_max:
-            msg = str(error)
-            suffix = f" and {eff_min_samples}"
-            if msg.endswith(suffix):
-                raise ValueError(f"{msg[: -len(suffix)]} and {cfg.min_samples}") from None
+        msg = str(error)
+        prefix, sep, _ = msg.partition("; need ")
+        if sep and msg.startswith(f"Calibration rejected for {metric_id}: "):
+            raise ValueError(
+                f"{prefix}; need {cfg.min_valid_duration_seconds}s and {cfg.min_samples}"
+            ) from None
         raise
     return BaselineEstimate(
         metric_id=res[0],

@@ -174,6 +174,14 @@ fn validate_monotonic_samples(samples: &[(f64, Option<f64>)]) -> Result<(), Core
     Ok(())
 }
 
+fn wrap_angle_safe(angle: f64) -> f64 {
+    if !angle.is_finite() {
+        return f64::NAN;
+    }
+    let reduced = angle.rem_euclid(360.0);
+    (reduced + 180.0).rem_euclid(360.0) - 180.0
+}
+
 /// Exact NumPy `method="linear"` quantile over a pre-sorted finite non-empty slice (`0.0 <= q <= 1.0`).
 ///
 /// Uses NumPy's `_lerp` upper/lower branches when `b - a` is finite and falls back to a convex
@@ -182,6 +190,11 @@ pub fn linear_quantile(sorted: &[f64], q: f64) -> Result<f64, CoreError> {
     if sorted.is_empty() {
         return Err(CoreError::ContractValidation(
             "sorted quantile slice must be non-empty".to_owned(),
+        ));
+    }
+    if sorted.iter().any(|v| !v.is_finite()) {
+        return Err(CoreError::ContractValidation(
+            "sorted quantile slice must contain only finite values".to_owned(),
         ));
     }
     if !q.is_finite() || !(0.0..=1.0).contains(&q) {
@@ -218,6 +231,11 @@ fn median_f64(values: &[f64]) -> Result<f64, CoreError> {
     if values.is_empty() {
         return Err(CoreError::ContractValidation(
             "median requires at least one value".to_owned(),
+        ));
+    }
+    if values.iter().any(|v| v.is_nan()) {
+        return Err(CoreError::ContractValidation(
+            "median inputs must not contain NaN".to_owned(),
         ));
     }
     let mut sorted = values.to_vec();
@@ -289,15 +307,26 @@ pub fn estimate_baseline(
 
     let mut values: Vec<f64> = valid.iter().map(|&(_, v)| v).collect();
     if config.angular {
-        let anchor = values[0];
+        let anchor = wrap_angle_safe(values[0]);
         for v in &mut values {
-            *v = anchor + wrapped(*v - anchor);
+            let w = wrap_angle_safe(*v);
+            *v = anchor + wrapped(w - anchor);
         }
+    }
+    if values.iter().any(|v| !v.is_finite()) {
+        return Err(CoreError::ContractValidation(format!(
+            "Calibration rejected: non-finite values for {metric_id}"
+        )));
     }
     let med = median_f64(&values)?;
     let deviations: Vec<f64> = values.iter().map(|v| (v - med).abs()).collect();
     let mad = median_f64(&deviations)?;
     let baseline = if config.angular { wrapped(med) } else { med };
+    if !baseline.is_finite() || !mad.is_finite() {
+        return Err(CoreError::ContractValidation(format!(
+            "Calibration rejected: non-finite estimate for {metric_id}"
+        )));
+    }
     if let Some(max_mad) = config.max_mad {
         if mad > max_mad {
             return Err(CoreError::ContractValidation(format!(
@@ -715,5 +744,31 @@ mod tests {
         assert_eq!(summary.median, 0.0);
         assert!(summary.lower_quantile.is_finite());
         assert!(summary.upper_quantile.is_finite());
+
+        assert!(linear_quantile(&[f64::NAN, 1.0], 0.5).is_err());
+        assert!(median_f64(&[f64::NAN, 1.0]).is_err());
+
+        let ang2 = [(0.0, Some(1e308)), (0.5, Some(-1e308))];
+        let ang_cfg = BaselineConfig {
+            angular: true,
+            min_samples: 2,
+            min_valid_duration_seconds: 0.25,
+            max_mad: None,
+            ..BaselineConfig::default()
+        };
+        let ang2_est = estimate_baseline("ang2", &ang2, 0.0, &ang_cfg).unwrap();
+        assert!(ang2_est.baseline.is_finite());
+        assert!(ang2_est.mad.is_finite() && ang2_est.mad > 0.0);
+
+        let ang3 = [(0.0, Some(1e308)), (0.25, Some(-1e308)), (0.5, Some(0.0))];
+        let ang3_est = estimate_baseline("ang3", &ang3, 0.0, &ang_cfg).unwrap();
+        assert!(ang3_est.baseline.is_finite());
+        assert!(ang3_est.mad.is_finite() && ang3_est.mad > 0.0);
+
+        let ang3_strict = BaselineConfig {
+            max_mad: Some(0.0),
+            ..ang_cfg
+        };
+        assert!(estimate_baseline("ang3", &ang3, 0.0, &ang3_strict).is_err());
     }
 }
