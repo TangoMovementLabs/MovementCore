@@ -6,7 +6,7 @@
 >
 > **Owner:** Antigravity (`AI-003`) | **Independent QA:** Codex (`AI-004`) | **Decision Owner:** Founder
 >
-> **Status:** Complete locally on branch `feat/mc-rust-r8-release-retirement` (Round 1 `R8-01`–`R8-05` and Round 2 `R8-03` string-input budget / committed-notice equality findings resolved; awaiting Round 3 Codex sign-off and Founder approval before merging PRs and pushing `v0.3.0` tag)
+> **Status:** Complete locally on branch `feat/mc-rust-r8-release-retirement` (Round 1–3 code, test, CI, and contract findings closed; release evidence provenance aligned for final Codex sign-off and Founder approval before merging PRs and pushing `v0.3.0` tag)
 
 ---
 
@@ -35,7 +35,7 @@ All canonical numerical, validation, identity-tracking, metric-DAG, temporal-fil
   - `python-reference`: Frozen pure-Python baseline `TangoMovementLabs/MovementCore@8156b5669209222f706082f20a58c544d4742414` (`0.2.0`) executed in an isolated venv (`venv_py`).
   - `rust-direct`: Pure Rust binary benchmark [`crates/movement-core/examples/bench_core.rs`](../../crates/movement-core/examples/bench_core.rs) (`cargo run --release -p movement-core --example bench_core --locked`, zero Python/NumPy).
   - `rust-bound`: Installed `0.3.0` release wheel (`movement_core-0.3.0-cp311-abi3-win_amd64.whl`) running [`benchmarks/bench_rust_vs_python.py`](../../benchmarks/bench_rust_vs_python.py) from an isolated scratch directory outside the checkout (`venv_rust`).
-- **Sampling protocol:** Each workload runs `2` warmup passes followed by `5` independent GC-collected trials (`passes=6` for `300`-frame workloads = `1,800` frames/trial; `passes=2` for `long_30fps_1500` = `3,000` frames/trial) selecting the median-`p95` trial, plus a separate `tracemalloc` peak heap pass so instrumentation never skews timed latencies. Real-world tango/giro accuracy remains gated separately because **zero authorised annotated tango/giro video clips exist in either repository**.
+- **Sampling protocol:** Each workload runs `2` warmup passes followed by `5` independent GC-collected trials (`passes=6` for `300`-frame workloads = `1,800` frames/trial; `passes=2` for `long_30fps_1500` = `3,000` frames/trial) selecting the median-`p95` trial, plus a separate `tracemalloc` peak heap pass so instrumentation never skews timed latencies. A refreshed candidate verification run (`rust_bound_candidate.json`) attributing the final `HEAD` `.whl` and `.tar.gz` sizes is archived alongside the release handoff and verified independently by QA. Real-world tango/giro accuracy remains gated separately because **zero authorised annotated tango/giro video clips exist in either repository**.
 
 ### 2.2 Per-Frame Latency, Memory & Section 10 Gate (`p95 <= 1.10x` Reference)
 
@@ -79,8 +79,7 @@ All canonical numerical, validation, identity-tracking, metric-DAG, temporal-fil
   - Release & CI workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml`) run `cargo audit` (blocked locally offline without advisory DB/binary; enforced online in CI/Release), `wasm32-unknown-unknown` build verification, Linux `manylinux: auto` + Windows + macOS `abi3` wheel matrix builds, isolated wheel/sdist install smoke tests, `sbom.cdx.json` generation, `SHA256SUMS.txt`, and PyPI OIDC Trusted Publishing.
 - **Built `0.3.0` Candidate Artifacts Verified Locally (Outside Checkout):**
   - `movement_core-0.3.0-cp311-abi3-win_amd64.whl`: `968,105` bytes | SHA-256 `2A66CE2812E888C35E4DF147262E442D72F5D86CEF548702F3B3F45CA5CCB781`
-  - `movement_core-0.3.0.tar.gz` *(built prior to this updated report markdown; wheel binary/metadata are invariant to `docs/`)*: `255,676` bytes | SHA-256 `B44F97B439867802D2D38A9E1D8B845B0F8FEE4EAEDB8BA1E1FF36BA3DEE8F11`
-  - `sbom.cdx.json` (`CycloneDX 1.5`, `34` components): `15,598` bytes | SHA-256 `0F5C97611D3D5C6BF81E84BC7ED432E462664FE511D53688647A9AD1475E2E97`
+  - `movement_core-0.3.0.tar.gz` and `sbom.cdx.json` (`CycloneDX 1.5`, `34` components including wheel & sdist digests): because `maturin sdist` packages `docs/**/*`, final-`HEAD` `.tar.gz` and `sbom.cdx.json` byte sizes and SHA-256 digests are generated directly from the final committed `HEAD` tree and recorded in the Stage R8 QA review handover (`r8_release_retirement_qa_review.md`) and GitHub Release `SHA256SUMS.txt` rather than self-referentially inside `docs/`.
 
 ---
 
@@ -156,8 +155,7 @@ parity_differences:
   - "Same approved R2-R6 contracts retained cleanly in 0.3.0; NativeAnalysisSession process_observation_json and process_continuous_json return typed PyO3 tuples to Python facade"
 artifacts_and_hashes:
   - "movement_core-0.3.0-cp311-abi3-win_amd64.whl (968105 bytes): 2A66CE2812E888C35E4DF147262E442D72F5D86CEF548702F3B3F45CA5CCB781"
-  - "movement_core-0.3.0.tar.gz (255676 bytes, pre-doc snapshot): B44F97B439867802D2D38A9E1D8B845B0F8FEE4EAEDB8BA1E1FF36BA3DEE8F11"
-  - "sbom.cdx.json (15598 bytes): 0F5C97611D3D5C6BF81E84BC7ED432E462664FE511D53688647A9AD1475E2E97"
+  - "movement_core-0.3.0.tar.gz & sbom.cdx.json: generated from final HEAD tree and recorded in Stage R8 QA handover and GitHub Release SHA256SUMS.txt"
   - "THIRD_PARTY_LICENSES.md"
   - "scripts/generate_sbom.py"
   - "crates/movement-core/examples/bench_core.rs"
