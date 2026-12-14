@@ -6,6 +6,7 @@ import argparse
 import ctypes
 import ctypes.wintypes
 import gc
+import hashlib
 import json
 import math
 import os
@@ -451,9 +452,11 @@ def run_benchmark(
     if wheel_path is not None and wheel_path.is_file():
         artifacts["wheel_name"] = wheel_path.name
         artifacts["wheel_bytes"] = wheel_path.stat().st_size
+        artifacts["wheel_sha256"] = hashlib.sha256(wheel_path.read_bytes()).hexdigest()
     if sdist_path is not None and sdist_path.is_file():
         artifacts["sdist_name"] = sdist_path.name
         artifacts["sdist_bytes"] = sdist_path.stat().st_size
+        artifacts["sdist_sha256"] = hashlib.sha256(sdist_path.read_bytes()).hexdigest()
 
     return {
         "label": label,
