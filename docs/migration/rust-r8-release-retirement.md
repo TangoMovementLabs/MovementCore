@@ -6,7 +6,7 @@
 >
 > **Owner:** Antigravity (`AI-003`) | **Independent QA:** Codex (`AI-004`) | **Decision Owner:** Founder
 >
-> **Status:** Complete locally on branch `feat/mc-rust-r8-release-retirement` (all Round 1 QA findings `R8-01`–`R8-05` resolved; awaiting Round 2 Codex sign-off and Founder approval before merging PRs and pushing `v0.3.0` tag)
+> **Status:** Complete locally on branch `feat/mc-rust-r8-release-retirement` (Round 1 `R8-01`–`R8-05` and Round 2 `R8-03` string-input budget / committed-notice equality findings resolved; awaiting Round 3 Codex sign-off and Founder approval before merging PRs and pushing `v0.3.0` tag)
 
 ---
 
@@ -17,7 +17,7 @@ All canonical numerical, validation, identity-tracking, metric-DAG, temporal-fil
 - **Strict native loader:** [`src/movement_core/_backend.py`](../../src/movement_core/_backend.py) raises an explicit `ImportError` if `movement_core._native` is unavailable (`engine_backend == "rust"`, `native_version == "0.3.0"`, `CONTRACT_VERSION == "1.0"`).
 - **Verified direct `_NATIVE` bindings (`tests/unit/test_stage_r8_retirement.py`):** Every computational module (`contracts.envelope`, `quality.landmarks`, `geometry.planar`, `tracking.models`, `tracking.session`, `metrics.registry`, `temporal.filters`, `calibration.statistics`, `pipelines.session`) binds `_NATIVE is movement_core._native` directly.
 - **Contract-preserving typed PyO3 fast paths:**
-  - `src/movement_core/contracts/envelope.py`: `_dumps_envelope_fast()` shares the exact `200,000`-node bridge budget (`_envelope_base_node_count(env)` + `_check_json_safe(env.metadata, ..., depth=1, budget=[base_nodes])`) across `validate_observation_envelope`, `observation_to_dict`, `observation_to_json`, `envelope_to_frame_observation`, and `AnalysisSession.process_observation` (`R8-03`).
+  - `src/movement_core/contracts/envelope.py`: `_dumps_envelope_fast()` shares the exact `200,000`-node / `64`-depth bridge budget (`_envelope_base_node_count(env)` + `_check_json_safe(env.metadata, ..., depth=1, budget=[base_nodes])`) across `validate_observation_envelope`, `observation_to_dict`, `observation_to_json`, `envelope_to_frame_observation`, and `AnalysisSession.process_observation` for `ObservationEnvelope`, `dict`, and raw JSON `str` inputs regardless of callback registration (`R8-03`).
   - `crates/movement-core-python/src/lib.rs` & `src/movement_core/pipelines/session.py`: `NativeAnalysisSession.process_observation_json` and `process_continuous_json` validate envelopes in Rust with the GIL released (`py.allow_threads`), invoke host `MetricPlugin` callbacks synchronously over typed PyO3 tuples (`PyPipelineHost`) with lazy pose normalization only *after* Rust envelope validation succeeds (`R8-02`, zero Rust locks held across callbacks), and return typed `NativeFrameResultTuple` structures to Python.
 - **Standalone / non-numeric modules retained in Python:**
   - `movement_core.pose` (optional `[mediapipe]` lazy adapter & offline model SHA-256 verification)
@@ -78,8 +78,8 @@ All canonical numerical, validation, identity-tracking, metric-DAG, temporal-fil
   - [`scripts/generate_sbom.py`](../../scripts/generate_sbom.py) (`--check-licenses`, LF `newline="\n"` per `R8-01`) verified all `32` locked Cargo packages against the permissive SPDX allowlist (`Apache-2.0`, `MIT`, `Unlicense`, `Unicode-3.0`, `Apache-2.0 WITH LLVM-exception`) and generated LF-normalized [`THIRD_PARTY_LICENSES.md`](../../THIRD_PARTY_LICENSES.md), bundled inside wheel/sdist `.dist-info/licenses/` alongside `LICENSE` and `NOTICE`.
   - Release & CI workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml`) run `cargo audit` (blocked locally offline without advisory DB/binary; enforced online in CI/Release), `wasm32-unknown-unknown` build verification, Linux `manylinux: auto` + Windows + macOS `abi3` wheel matrix builds, isolated wheel/sdist install smoke tests, `sbom.cdx.json` generation, `SHA256SUMS.txt`, and PyPI OIDC Trusted Publishing.
 - **Built `0.3.0` Candidate Artifacts Verified Locally (Outside Checkout):**
-  - `movement_core-0.3.0-cp311-abi3-win_amd64.whl`: `968,120` bytes | SHA-256 `E67BE2479C2258F1248997E6F88146E473EAC85D327FD579B1E81CE81B758D07`
-  - `movement_core-0.3.0.tar.gz` *(built prior to this updated report markdown; wheel binary is invariant to `docs/`)*: `254,547` bytes | SHA-256 `868600AB95BD056D338F5FD5C67FEE5B4B373895745959598B41A6E79748D6DE`
+  - `movement_core-0.3.0-cp311-abi3-win_amd64.whl`: `968,105` bytes | SHA-256 `2A66CE2812E888C35E4DF147262E442D72F5D86CEF548702F3B3F45CA5CCB781`
+  - `movement_core-0.3.0.tar.gz` *(built prior to this updated report markdown; wheel binary/metadata are invariant to `docs/`)*: `255,676` bytes | SHA-256 `B44F97B439867802D2D38A9E1D8B845B0F8FEE4EAEDB8BA1E1FF36BA3DEE8F11`
   - `sbom.cdx.json` (`CycloneDX 1.5`, `34` components): `15,598` bytes | SHA-256 `0F5C97611D3D5C6BF81E84BC7ED432E462664FE511D53688647A9AD1475E2E97`
 
 ---
@@ -155,8 +155,8 @@ tests_failed_or_skipped:
 parity_differences:
   - "Same approved R2-R6 contracts retained cleanly in 0.3.0; NativeAnalysisSession process_observation_json and process_continuous_json return typed PyO3 tuples to Python facade"
 artifacts_and_hashes:
-  - "movement_core-0.3.0-cp311-abi3-win_amd64.whl (968120 bytes): E67BE2479C2258F1248997E6F88146E473EAC85D327FD579B1E81CE81B758D07"
-  - "movement_core-0.3.0.tar.gz (254547 bytes, pre-doc snapshot): 868600AB95BD056D338F5FD5C67FEE5B4B373895745959598B41A6E79748D6DE"
+  - "movement_core-0.3.0-cp311-abi3-win_amd64.whl (968105 bytes): 2A66CE2812E888C35E4DF147262E442D72F5D86CEF548702F3B3F45CA5CCB781"
+  - "movement_core-0.3.0.tar.gz (255676 bytes, pre-doc snapshot): B44F97B439867802D2D38A9E1D8B845B0F8FEE4EAEDB8BA1E1FF36BA3DEE8F11"
   - "sbom.cdx.json (15598 bytes): 0F5C97611D3D5C6BF81E84BC7ED432E462664FE511D53688647A9AD1475E2E97"
   - "THIRD_PARTY_LICENSES.md"
   - "scripts/generate_sbom.py"

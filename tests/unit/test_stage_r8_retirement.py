@@ -214,6 +214,7 @@ def test_sbom_and_license_check_script(tmp_path: Path) -> None:
     notices_bytes = notices_path.read_bytes()
     assert b"\r\n" not in sbom_bytes
     assert b"\r\n" not in notices_bytes
+    assert notices_bytes == (REPO_ROOT / "THIRD_PARTY_LICENSES.md").read_bytes()
     sbom = json.loads(sbom_bytes.decode("utf-8"))
     assert sbom["bomFormat"] == "CycloneDX"
     assert sbom["specVersion"] == "1.5"
@@ -301,11 +302,22 @@ def test_shared_envelope_json_node_budget_boundary() -> None:
     assert observation_to_dict(at_limit)["session_id"] == "budget-check"
     assert envelope_to_frame_observation(at_limit).width == 640
 
-    sess_ok = AnalysisSession(config=PipelineConfig(session_id="budget-check"))
-    try:
-        assert sess_ok.process_observation(at_limit).frame_index == 0
-    finally:
-        sess_ok.close()
+    at_dict = observation_to_dict(at_limit)
+    at_json = observation_to_json(at_limit)
+    over_dict = observation_to_dict(at_limit)
+    over_dict["metadata"] = {"x": [0] * (max_list_items + 1)}
+    over_json = json.dumps(over_dict, allow_nan=False, separators=(",", ":"))
+
+    def _budget_host(ctx: MetricEvaluationContext, _deps: Any) -> MetricValue:
+        return MetricValue(
+            metric_id="budget_host",
+            version="1.0",
+            unit="u",
+            value=1.0,
+            quality=QualityResult(True),
+            landmark_set_used=None,
+            pose_origin=ctx.pose_origin,
+        )
 
     for api_fn in (
         validate_observation_envelope,
@@ -316,9 +328,30 @@ def test_shared_envelope_json_node_budget_boundary() -> None:
         with pytest.raises(ContractValidationError, match="maximum JSON node budget"):
             api_fn(over_limit)
 
-    sess_bad = AnalysisSession(config=PipelineConfig(session_id="budget-check"))
-    try:
-        with pytest.raises(ContractValidationError, match="maximum JSON node budget"):
-            sess_bad.process_observation(over_limit)
-    finally:
-        sess_bad.close()
+    for register_host in (False, True):
+        reg = create_default_registry()
+        req = ["head_forward"]
+        if register_host:
+            reg.register(
+                MetricDefinition(metric_id="budget_host", version="1.0", unit="u"),
+                _budget_host,
+            )
+            req.append("budget_host")
+        cfg = PipelineConfig(
+            session_id="budget-check",
+            metric_config=MetricExecutionConfig(requested_metrics=tuple(req)),
+        )
+        for ok_payload in (at_limit, at_dict, at_json):
+            sess_ok = AnalysisSession(config=cfg, registry=reg)
+            try:
+                assert sess_ok.process_observation(ok_payload).frame_index == 0
+            finally:
+                sess_ok.close()
+
+        for bad_payload in (over_limit, over_dict, over_json):
+            sess_bad = AnalysisSession(config=cfg, registry=reg)
+            try:
+                with pytest.raises(ContractValidationError, match="maximum JSON node budget"):
+                    sess_bad.process_observation(bad_payload)
+            finally:
+                sess_bad.close()

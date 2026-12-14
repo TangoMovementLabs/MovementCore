@@ -510,8 +510,6 @@ class AnalysisSession:
             env_json = _dumps_envelope_fast(observation)
             if has_callbacks:
                 source_env = observation
-        elif isinstance(observation, str) and not has_callbacks:
-            env_json = observation
         else:
             valid = ingest_observation(observation, session_id=self._config.session_id)
             env_json = _dumps_envelope_fast(valid)
