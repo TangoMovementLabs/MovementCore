@@ -12,7 +12,7 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from types import MappingProxyType
-from typing import Any, Literal, NoReturn
+from typing import Any, Literal, NoReturn, cast
 
 from movement_core._backend import load_native
 from movement_core.contracts import (
@@ -232,6 +232,145 @@ def _invoke_host_metric(
         raise TypeError(f"Metric {metric_id!r} compute callable must return a MetricValue")
     store.append(val)
     return _encode_host_metric_value(val, len(store) - 1)
+
+
+def _value_from_tuple(
+    raw: tuple[
+        str,
+        str,
+        str,
+        float | None,
+        tuple[float, float, float] | None,
+        bool,
+        str,
+        float | None,
+        list[str] | None,
+        str,
+        int | None,
+    ],
+) -> MetricValue:
+    opt_float = raw[3]
+    opt_bundle = raw[4]
+    value: Any
+    if opt_bundle is not None:
+        value = {
+            "head_forward": float(opt_bundle[0]),
+            "head_inclination": float(opt_bundle[1]),
+            "trunk_inclination": float(opt_bundle[2]),
+        }
+    elif opt_float is not None:
+        value = float(opt_float)
+    else:
+        value = None
+    lsu = raw[8]
+    return MetricValue(
+        metric_id=raw[0],
+        version=raw[1],
+        unit=raw[2],
+        value=value,
+        quality=QualityResult(bool(raw[5]), raw[6], raw[7]),
+        landmark_set_used=None if lsu is None else tuple(lsu),
+        pose_origin=cast(PoseOrigin, raw[9]),
+    )
+
+
+def _invoke_host_metric_typed(
+    callbacks: Mapping[str, MetricComputeFn],
+    pose: Mapping[str, Landmark],
+    world_pose: Mapping[str, Landmark] | None,
+    params: Mapping[str, Any],
+    store: list[MetricValue],
+    metric_id: str,
+    ctx_tuple: tuple[int, int, str, float, str, str, list[str] | None],
+    deps_list: list[
+        tuple[
+            str,
+            str,
+            str,
+            str,
+            float | None,
+            tuple[float, float, float] | None,
+            bool,
+            str,
+            float | None,
+            list[str] | None,
+            str,
+            int | None,
+        ]
+    ],
+) -> tuple[
+    tuple[float, float, float] | None,
+    float | None,
+    str,
+    str,
+    str,
+    bool,
+    str,
+    float | None,
+    list[str] | None,
+    str,
+    int,
+]:
+    fn = callbacks[metric_id]
+    sel = ctx_tuple[6]
+    ctx = MetricEvaluationContext(
+        pose=pose,
+        width=ctx_tuple[0],
+        height=ctx_tuple[1],
+        facing=cast(Literal["left", "right"], ctx_tuple[2]),
+        confidence=ctx_tuple[3],
+        pose_origin=cast(PoseOrigin, ctx_tuple[4]),
+        world_pose=world_pose,
+        coordinate_system=cast(CoordinateSystem, ctx_tuple[5]),
+        params=params,
+        selected_landmark_set=None if sel is None else tuple(sel),
+    )
+    dep_map: dict[str, MetricValue] = {}
+    for dep_entry in deps_list:
+        handle = dep_entry[11]
+        dep_map[dep_entry[0]] = store[handle] if handle is not None else _value_from_tuple(dep_entry[1:])
+    val = fn(ctx, MappingProxyType(dep_map))
+    if not isinstance(val, MetricValue):
+        raise TypeError(f"Metric {metric_id!r} compute callable must return a MetricValue")
+    store.append(val)
+    bundle: tuple[float, float, float] | None = None
+    scalar_float: float | None = None
+    raw_val = val.value
+    if (
+        isinstance(raw_val, int | float)
+        and not isinstance(raw_val, bool)
+        and math.isfinite(float(raw_val))
+    ):
+        scalar_float = float(raw_val)
+    elif isinstance(raw_val, dict) and all(
+        isinstance(raw_val.get(k), int | float)
+        and not isinstance(raw_val.get(k), bool)
+        and math.isfinite(float(raw_val[k]))
+        for k in _BUNDLE_KEYS
+    ):
+        bundle = (
+            float(raw_val["head_forward"]),
+            float(raw_val["head_inclination"]),
+            float(raw_val["trunk_inclination"]),
+        )
+    view_width = (
+        None
+        if val.quality.view_width is None or not math.isfinite(val.quality.view_width)
+        else float(val.quality.view_width)
+    )
+    return (
+        bundle,
+        scalar_float,
+        val.metric_id,
+        val.version,
+        val.unit,
+        bool(val.quality.valid),
+        val.quality.reason,
+        view_width,
+        None if val.landmark_set_used is None else list(val.landmark_set_used),
+        val.pose_origin,
+        len(store) - 1,
+    )
 
 
 def _decode_execution_payload(

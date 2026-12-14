@@ -195,6 +195,17 @@ def _dumps_checked(obj: Any, path: str) -> str:
         raise ContractValidationError(f"Invalid {path} payload: {exc}") from exc
 
 
+def _dumps_envelope_fast(env: ObservationEnvelope) -> str:
+    """Serialize a typed ``ObservationEnvelope`` to JSON without redundant full-tree checks."""
+    raw = _envelope_to_raw(env)
+    if env.metadata:
+        raw["metadata"] = _check_json_safe(env.metadata, "observation.metadata")
+    try:
+        return json.dumps(raw, allow_nan=False, separators=(",", ":"))
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise ContractValidationError(f"Invalid observation payload: {exc}") from exc
+
+
 def _landmark_to_raw(lm: Landmark, path: str) -> dict[str, Any]:
     if not isinstance(lm, Landmark):
         raise ContractValidationError(f"{path} must be a Landmark")
@@ -462,7 +473,7 @@ def _validate_sequence_json_native(raw_json: str, *, strict: bool) -> str:
 
 def validate_observation_envelope(env: ObservationEnvelope) -> ObservationEnvelope:
     """Validate and return a normalized ``ObservationEnvelope`` via Rust."""
-    raw_json = _dumps_checked(_envelope_to_raw(env), "observation")
+    raw_json = _dumps_envelope_fast(env)
     canonical = _validate_envelope_json_native(raw_json, strict=True)
     return _envelope_from_validated(json.loads(canonical))
 
@@ -476,7 +487,7 @@ def validate_observation_sequence(seq: ObservationSequence) -> ObservationSequen
 
 def observation_to_dict(env: ObservationEnvelope) -> dict[str, Any]:
     """Serialize a validated ``ObservationEnvelope`` to a JSON-compatible dictionary."""
-    raw_json = _dumps_checked(_envelope_to_raw(env), "observation")
+    raw_json = _dumps_envelope_fast(env)
     canonical = _validate_envelope_json_native(raw_json, strict=True)
     return cast(dict[str, Any], json.loads(canonical))
 
@@ -492,7 +503,7 @@ def observation_from_dict(data: Mapping[str, Any], *, strict: bool = True) -> Ob
 
 def observation_to_json(env: ObservationEnvelope) -> str:
     """Serialize an ``ObservationEnvelope`` to strict finite JSON via Rust."""
-    raw_json = _dumps_checked(_envelope_to_raw(env), "observation")
+    raw_json = _dumps_envelope_fast(env)
     return _validate_envelope_json_native(raw_json, strict=True)
 
 

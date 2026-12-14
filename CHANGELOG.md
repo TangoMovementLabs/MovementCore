@@ -6,6 +6,19 @@ The format is based on Keep a Changelog.
 
 ## [Unreleased]
 
+## [0.3.0] - Pending Founder Release Approval
+
+### Changed (`MC-RUST-001` Stages R1–R8)
+
+- **Native Rust Core & Python Numerical Engine Retirement (`crates/movement-core`, `crates/movement-core-python`):**
+  - Migrated `contracts`, `quality`, `geometry`, `tracking`, `metrics`, `temporal`, `calibration`, and `pipelines` (`AnalysisSession`) into pure `#![forbid(unsafe_code)]` Rust (`movement-core`) exposed in-process via PyO3 + `maturin` (`movement_core._native`, `engine_backend = "rust"`, `native_version = "0.3.0"`).
+  - Retired all production Python numerical implementations and forbade silent Python fallback (`movement_core._backend.load_native()` raises `ImportError` if `_native` is missing).
+  - Exposed continuous-`f64` `process_continuous_observation()`, segment-aware `pause(reason)` archival, strict `session_id` isolation (`MCCONTRACT|`), O(per-frame) tracker rollback on frame errors, GIL release during pure Rust compute, lock-free `MappingProxyType` host plugin callbacks, and reentrancy guards.
+- **Version Strategy (`v0.2.0` -> `0.3.0`), Security & Supply Chain:**
+  - Advanced from burned tag `v0.2.0` (`6574351`, `0.1.0`) to `0.3.0` without rewriting git history.
+  - Added CycloneDX `1.5` SBOM + permissive SPDX allowlist tooling (`scripts/generate_sbom.py`), `THIRD_PARTY_LICENSES.md` bundled inside wheels/sdists, `cargo audit` CI gates, and multi-platform release automation (`.github/workflows/release.yml` for Linux `manylinux`, Windows `x86_64`, macOS `arm64`, sdist, `sbom.cdx.json`, `SHA256SUMS.txt`, and PyPI OIDC Trusted Publishing).
+  - **Rollback note:** Rollback restores the prior frozen pure-Python `MovementCore` pin (`ed8e5d7`) and `TangoPosture v0.6.0` installer cleanly; `schemas/observation_*.v1.schema.json` and downstream `.tp`/`.tpc`/SQLite archives remain unchanged.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added

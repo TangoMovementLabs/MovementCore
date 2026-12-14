@@ -560,27 +560,23 @@ def test_stage_r6_gil_released_during_rust_only_execution() -> None:
     thread.start()
     assert started.wait(timeout=2.0)
 
-    def _noop_dispatch(idx: int, mid: str, ctx_json: str, deps_json: str) -> str:
+    def _noop_dispatch(*_args: Any) -> Any:
         raise AssertionError("builtin metrics should not invoke host callback")
 
     try:
         b_obs = ticks
-        obs_out = json.loads(
-            sess._native.process_observation_json(env_json, "[]", None, _noop_dispatch)
-        )
+        obs_out = sess._native.process_observation_json(env_json, "[]", None, _noop_dispatch)
         obs_ticks = ticks - b_obs
 
         b_cont = ticks
-        cont_out = json.loads(
-            sess._native.process_continuous_json(0.2, 640, 480, poses_json, None, _noop_dispatch)
-        )
+        cont_out = sess._native.process_continuous_json(0.2, 640, 480, poses_json, None, _noop_dispatch)
         cont_ticks = ticks - b_cont
     finally:
         stop.set()
         thread.join(timeout=2.0)
 
-    assert len(obs_out["tracks"]) == 1500
-    assert len(cont_out["tracks"]) == 1500
+    assert len(obs_out[5]) == 1500
+    assert len(cont_out[5]) == 1500
     assert obs_ticks > 100
     assert cont_ticks > 100
 

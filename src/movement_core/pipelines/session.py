@@ -19,19 +19,20 @@ from movement_core.contracts import (
     ObservationEnvelope,
     PoseOrigin,
     ingest_observation,
-    observation_to_json,
 )
+from movement_core.contracts.envelope import _dumps_envelope_fast
 from movement_core.metrics import (
     MetricExecutionPlan,
+    MetricExecutionResult,
     MetricRegistry,
     MetricValue,
     create_default_registry,
 )
 from movement_core.metrics.registry import (
-    _decode_execution_payload,
-    _invoke_host_metric,
+    _invoke_host_metric_typed,
     _pose_to_json,
     _raise_mapped,
+    _value_from_tuple,
 )
 from movement_core.pose.protocols import PoseProvider
 from movement_core.temporal import (
@@ -136,60 +137,126 @@ def _normalize_landmarks(
     return dict(landmarks)
 
 
-def _hydrate_frame_result(
-    data: Mapping[str, Any],
+def _hydrate_frame_result_tuple(
+    data: tuple[
+        str,
+        int,
+        float,
+        int,
+        int,
+        list[
+            tuple[
+                int | None,
+                str | None,
+                str | None,
+                tuple[
+                    str,
+                    str | None,
+                    float | None,
+                    float | None,
+                    str,
+                    bool,
+                    float | None,
+                    str | None,
+                    str | None,
+                    bool,
+                ],
+                str,
+                list[str],
+                list[
+                    tuple[
+                        str,
+                        str,
+                        str,
+                        float | None,
+                        tuple[float, float, float] | None,
+                        bool,
+                        str,
+                        float | None,
+                        list[str] | None,
+                        str,
+                        int | None,
+                    ]
+                ],
+                list[tuple[str, int]],
+                list[
+                    tuple[
+                        str,
+                        float,
+                        str,
+                        float | None,
+                        float | None,
+                        float | None,
+                        str,
+                        str,
+                        bool,
+                    ]
+                ],
+                bool,
+            ]
+        ],
+        list[str],
+        bool,
+        str | None,
+    ],
     plan: MetricExecutionPlan,
     store: Sequence[MetricValue],
 ) -> FrameAnalysisResult:
     tracks: list[TrackAnalysisResult] = []
-    for tr in data["tracks"]:
-        ident = tr["identity"]
+    for tr in data[5]:
+        ident = tr[3]
         identity = IdentityRecord(
-            status=ident["status"],
-            track_namespace=ident["track_namespace"],
-            association_score=ident["association_score"],
-            association_margin=ident["association_margin"],
-            method=ident["method"],
-            occluded=bool(ident["occluded"]),
-            gap_seconds=ident["gap_seconds"],
-            reset_reason=ident["reset_reason"],
-            algorithm_version=ident["algorithm_version"],
-            visually_verified=bool(ident["visually_verified"]),
+            status=cast(Any, ident[0]),
+            track_namespace=ident[1],
+            association_score=ident[2],
+            association_margin=ident[3],
+            method=ident[4],
+            occluded=bool(ident[5]),
+            gap_seconds=ident[6],
+            reset_reason=ident[7],
+            algorithm_version=ident[8],
+            visually_verified=bool(ident[9]),
         )
+        results: dict[str, MetricValue] = {}
+        for mid, mv in zip(tr[5], tr[6], strict=True):
+            handle = mv[10]
+            results[mid] = store[handle] if handle is not None else _value_from_tuple(mv)
+        counts = dict(tr[7])
+        metrics_res = MetricExecutionResult(plan=plan, results=results, execution_counts=counts)
         temporal = {
-            mid: TemporalSample(
-                timestamp=float(s["timestamp"]),
-                metric_id=s["metric_id"],
-                raw=None if s["raw"] is None else float(s["raw"]),
-                smoothed=None if s["smoothed"] is None else float(s["smoothed"]),
-                delta=None if s["delta"] is None else float(s["delta"]),
-                state=cast(TemporalState, s["state"]),
-                semantics=cast(TemporalSemantics, s["semantics"]),
-                gap_reset=bool(s["gap_reset"]),
+            s[0]: TemporalSample(
+                timestamp=float(s[1]),
+                metric_id=s[2],
+                raw=None if s[3] is None else float(s[3]),
+                smoothed=None if s[4] is None else float(s[4]),
+                delta=None if s[5] is None else float(s[5]),
+                state=cast(TemporalState, s[6]),
+                semantics=cast(TemporalSemantics, s[7]),
+                gap_reset=bool(s[8]),
             )
-            for mid, s in tr["temporal"].items()
+            for s in tr[8]
         }
         tracks.append(
             TrackAnalysisResult(
-                track_id=tr["track_id"],
-                slot=tr["slot"],
+                track_id=tr[1],
+                slot=tr[2],
                 identity=identity,
-                pose_origin=cast(PoseOrigin, tr["pose_origin"]),
-                metrics=_decode_execution_payload(plan, tr["metrics"], store),
+                pose_origin=cast(PoseOrigin, tr[4]),
+                metrics=metrics_res,
                 temporal=MappingProxyType(temporal),
-                display_only=bool(tr["display_only"]),
+                display_only=bool(tr[9]),
             )
         )
     return FrameAnalysisResult(
-        session_id=data["session_id"],
-        frame_index=int(data["frame_index"]),
-        timestamp=float(data["timestamp"]),
-        width=int(data["width"]),
-        height=int(data["height"]),
+        session_id=data[0],
+        frame_index=int(data[1]),
+        timestamp=float(data[2]),
+        width=int(data[3]),
+        height=int(data[4]),
         tracks=tuple(tracks),
-        lost_track_ids=tuple(data["lost_track_ids"]),
-        cancelled=bool(data["cancelled"]),
-        error=data["error"],
+        lost_track_ids=tuple(data[6]),
+        cancelled=bool(data[7]),
+        error=data[8],
     )
 
 
@@ -365,34 +432,51 @@ class AnalysisSession:
         poses: Sequence[Mapping[str, Landmark]],
         world_poses: Sequence[Mapping[str, Landmark] | None],
         params: Mapping[str, Any] | None,
-        invoke: Callable[[Callable[[int, str, str, str], str]], str],
+        invoke: Callable[[Callable[..., Any]], Any],
     ) -> FrameAnalysisResult:
-        eff_params = MappingProxyType(dict(params) if params is not None else {})
-        ro_poses = tuple(MappingProxyType(dict(p)) for p in poses)
-        ro_world_poses = tuple(
-            None if wp is None else MappingProxyType(dict(wp)) for wp in world_poses
-        )
-        store: list[MetricValue] = []
-        callbacks = dict(self._registry._callbacks)
+        callbacks = self._registry._callbacks
+        if not callbacks:
 
-        def _dispatch(orig_idx: int, metric_id: str, ctx_json: str, deps_json: str) -> str:
-            return _invoke_host_metric(
-                callbacks,
-                ro_poses[orig_idx],
-                ro_world_poses[orig_idx],
-                eff_params,
-                store,
-                metric_id,
-                ctx_json,
-                deps_json,
+            def _no_host_callback(*_args: Any) -> Any:
+                raise RuntimeError(
+                    "Unexpected host callback invocation without registered Python callbacks"
+                )
+
+            dispatch_fn: Callable[..., Any] = _no_host_callback
+        else:
+            eff_params = MappingProxyType(dict(params) if params is not None else {})
+            ro_poses = tuple(MappingProxyType(dict(p)) for p in poses)
+            ro_world_poses = tuple(
+                None if wp is None else MappingProxyType(dict(wp)) for wp in world_poses
             )
+            store: list[MetricValue] = []
+            callbacks_copy = dict(callbacks)
+
+            def _dispatch(
+                orig_idx: int,
+                metric_id: str,
+                ctx_tuple: tuple[int, int, str, float, str, str, list[str] | None],
+                deps_list: list[Any],
+            ) -> Any:
+                return _invoke_host_metric_typed(
+                    callbacks_copy,
+                    ro_poses[orig_idx],
+                    ro_world_poses[orig_idx],
+                    eff_params,
+                    store,
+                    metric_id,
+                    ctx_tuple,
+                    deps_list,
+                )
+
+            dispatch_fn = _dispatch
 
         try:
-            raw = invoke(_dispatch)
+            raw = invoke(dispatch_fn)
         except ValueError as exc:
             _translate_native_value_error(exc)
 
-        result = _hydrate_frame_result(json.loads(raw), self._plan, store)
+        result = _hydrate_frame_result_tuple(raw, self._plan, store if callbacks else [])
         if not result.cancelled:
             self._history_cache.append(result)
         return result
@@ -407,13 +491,36 @@ class AnalysisSession:
         """Process one canonical or legacy frame through Rust tracking, metrics, and temporal state."""
         if self._native.closed:
             raise RuntimeError("AnalysisSession is closed")
-        valid = ingest_observation(observation, session_id=self._config.session_id)
-        norm_poses = [_normalize_landmarks(person.landmarks, valid) for person in valid.persons]
-        world_poses = [
-            dict(person.world_landmarks) if person.world_landmarks else None
-            for person in valid.persons
-        ]
-        env_json = observation_to_json(valid)
+        has_callbacks = bool(self._registry._callbacks)
+        norm_poses: list[Mapping[str, Landmark]] = []
+        world_poses: list[Mapping[str, Landmark] | None] = []
+        if isinstance(observation, ObservationEnvelope):
+            env_json = _dumps_envelope_fast(observation)
+            if has_callbacks:
+                if observation.coordinate_system == "image_normalized":
+                    norm_poses = [person.landmarks for person in observation.persons]
+                else:
+                    norm_poses = [
+                        _normalize_landmarks(person.landmarks, observation)
+                        for person in observation.persons
+                    ]
+                world_poses = [
+                    person.world_landmarks if person.world_landmarks else None
+                    for person in observation.persons
+                ]
+        elif isinstance(observation, str) and not has_callbacks:
+            env_json = observation
+        else:
+            valid = ingest_observation(observation, session_id=self._config.session_id)
+            env_json = _dumps_envelope_fast(valid)
+            if has_callbacks:
+                norm_poses = [
+                    _normalize_landmarks(person.landmarks, valid) for person in valid.persons
+                ]
+                world_poses = [
+                    dict(person.world_landmarks) if person.world_landmarks else None
+                    for person in valid.persons
+                ]
         anchors_json = _serialize_anchors(anchors)
         side = params.get("side") if params is not None else None
         preferred_side = side if isinstance(side, str) and side in ("left", "right") else None

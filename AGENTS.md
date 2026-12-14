@@ -18,14 +18,20 @@ Self-contained engineering instructions for `MovementCore` (`movement-core`).
 
 ## 3. Development & Verification Commands
 
-Requires Python `>=3.11` and `uv`:
+Requires Python `>=3.11`, Rust (`rust-toolchain.toml` pinning `1.100.1`, target `wasm32-unknown-unknown`), and `uv`:
 
 ```sh
+cargo fmt --all -- --check
+cargo clippy -p movement-core --all-targets --locked -- -D warnings
+cargo test -p movement-core --locked
+cargo check -p movement-core --target wasm32-unknown-unknown --locked
+cargo tree -p movement-core --locked
 uv sync --group dev
-uv run ruff check src tests
-uv run mypy src
+uv run python scripts/generate_sbom.py --check-licenses
+uv run ruff check src tests scripts benchmarks
+uv run mypy src scripts
 uv run pytest -q
-uv build
+uv run maturin build --release --locked --out dist
 ```
 
 Verify isolated wheel installation outside the repository checkout:
@@ -33,7 +39,7 @@ Verify isolated wheel installation outside the repository checkout:
 ```sh
 uv venv /tmp/mc-smoke
 uv pip install --python /tmp/mc-smoke/bin/python dist/movement_core-*.whl
-(cd /tmp && /tmp/mc-smoke/bin/python -c "import movement_core; print(movement_core.__version__, movement_core.CONTRACT_VERSION)")
+(cd /tmp && /tmp/mc-smoke/bin/python -c "import movement_core; print(movement_core.__version__, movement_core.engine_backend, movement_core.CONTRACT_VERSION)")
 ```
 
 ## 4. Branching, PR & Review Policy

@@ -1,7 +1,7 @@
 """Type stubs for the compiled Rust PyO3 extension ``movement_core._native``."""
 
 from collections.abc import Callable
-from typing import SupportsIndex, TypeAlias, overload
+from typing import Any, SupportsIndex, TypeAlias, overload
 
 ENGINE_BACKEND: str
 NATIVE_VERSION: str
@@ -289,8 +289,18 @@ class NativeAnalysisSession:
         envelope_json: str,
         anchors_json: str,
         preferred_side: str | None,
-        dispatch: Callable[[int, str, str, str], str],
-    ) -> str: ...
+        dispatch: Callable[..., Any],
+    ) -> tuple[
+        str,
+        int,
+        float,
+        int,
+        int,
+        list[Any],
+        list[str],
+        bool,
+        str | None,
+    ]: ...
     def process_continuous_json(
         self,
         timestamp: float,
@@ -298,5 +308,15 @@ class NativeAnalysisSession:
         height: int,
         poses_json: str,
         preferred_side: str | None,
-        dispatch: Callable[[int, str, str, str], str],
-    ) -> str: ...
+        dispatch: Callable[..., Any],
+    ) -> tuple[
+        str,
+        int,
+        float,
+        int,
+        int,
+        list[Any],
+        list[str],
+        bool,
+        str | None,
+    ]: ...
