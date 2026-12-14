@@ -1768,6 +1768,7 @@ impl NativeAnalysisSession {
     }
 
     #[pyo3(signature = (timestamp, width, height, poses_json, preferred_side, dispatch))]
+    #[allow(clippy::too_many_arguments)]
     fn process_continuous_json(
         &self,
         py: Python<'_>,

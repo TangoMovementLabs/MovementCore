@@ -429,8 +429,10 @@ class AnalysisSession:
 
     def _run_native_step(
         self,
-        poses: Sequence[Mapping[str, Landmark]],
-        world_poses: Sequence[Mapping[str, Landmark] | None],
+        pose_supplier: Callable[
+            [],
+            tuple[Sequence[Mapping[str, Landmark]], Sequence[Mapping[str, Landmark] | None]],
+        ],
         params: Mapping[str, Any] | None,
         invoke: Callable[[Callable[..., Any]], Any],
     ) -> FrameAnalysisResult:
@@ -445,10 +447,10 @@ class AnalysisSession:
             dispatch_fn: Callable[..., Any] = _no_host_callback
         else:
             eff_params = MappingProxyType(dict(params) if params is not None else {})
-            ro_poses = tuple(MappingProxyType(dict(p)) for p in poses)
-            ro_world_poses = tuple(
-                None if wp is None else MappingProxyType(dict(wp)) for wp in world_poses
-            )
+            cached_ro: (
+                tuple[tuple[Mapping[str, Landmark], ...], tuple[Mapping[str, Landmark] | None, ...]]
+                | None
+            ) = None
             store: list[MetricValue] = []
             callbacks_copy = dict(callbacks)
 
@@ -458,6 +460,17 @@ class AnalysisSession:
                 ctx_tuple: tuple[int, int, str, float, str, str, list[str] | None],
                 deps_list: list[Any],
             ) -> Any:
+                nonlocal cached_ro
+                if cached_ro is None:
+                    poses, world_poses = pose_supplier()
+                    cached_ro = (
+                        tuple(MappingProxyType(dict(p)) for p in poses),
+                        tuple(
+                            None if wp is None else MappingProxyType(dict(wp))
+                            for wp in world_poses
+                        ),
+                    )
+                ro_poses, ro_world_poses = cached_ro
                 return _invoke_host_metric_typed(
                     callbacks_copy,
                     ro_poses[orig_idx],
@@ -492,41 +505,43 @@ class AnalysisSession:
         if self._native.closed:
             raise RuntimeError("AnalysisSession is closed")
         has_callbacks = bool(self._registry._callbacks)
-        norm_poses: list[Mapping[str, Landmark]] = []
-        world_poses: list[Mapping[str, Landmark] | None] = []
+        source_env: ObservationEnvelope | None = None
         if isinstance(observation, ObservationEnvelope):
             env_json = _dumps_envelope_fast(observation)
             if has_callbacks:
-                if observation.coordinate_system == "image_normalized":
-                    norm_poses = [person.landmarks for person in observation.persons]
-                else:
-                    norm_poses = [
-                        _normalize_landmarks(person.landmarks, observation)
-                        for person in observation.persons
-                    ]
-                world_poses = [
-                    person.world_landmarks if person.world_landmarks else None
-                    for person in observation.persons
-                ]
+                source_env = observation
         elif isinstance(observation, str) and not has_callbacks:
             env_json = observation
         else:
             valid = ingest_observation(observation, session_id=self._config.session_id)
             env_json = _dumps_envelope_fast(valid)
             if has_callbacks:
+                source_env = valid
+
+        def _build_observation_poses() -> tuple[
+            Sequence[Mapping[str, Landmark]], Sequence[Mapping[str, Landmark] | None]
+        ]:
+            assert source_env is not None
+            if source_env.coordinate_system == "image_normalized":
+                norm_poses: Sequence[Mapping[str, Landmark]] = [
+                    person.landmarks for person in source_env.persons
+                ]
+            else:
                 norm_poses = [
-                    _normalize_landmarks(person.landmarks, valid) for person in valid.persons
+                    _normalize_landmarks(person.landmarks, source_env)
+                    for person in source_env.persons
                 ]
-                world_poses = [
-                    dict(person.world_landmarks) if person.world_landmarks else None
-                    for person in valid.persons
-                ]
+            world_poses = [
+                person.world_landmarks if person.world_landmarks else None
+                for person in source_env.persons
+            ]
+            return norm_poses, world_poses
+
         anchors_json = _serialize_anchors(anchors)
         side = params.get("side") if params is not None else None
         preferred_side = side if isinstance(side, str) and side in ("left", "right") else None
         return self._run_native_step(
-            norm_poses,
-            world_poses,
+            _build_observation_poses,
             params,
             lambda dispatch: self._native.process_observation_json(
                 env_json,
@@ -564,8 +579,7 @@ class AnalysisSession:
         side = params.get("side") if params is not None else None
         preferred_side = side if isinstance(side, str) and side in ("left", "right") else None
         return self._run_native_step(
-            pose_dicts,
-            world_poses,
+            lambda: (pose_dicts, world_poses),
             params,
             lambda dispatch: self._native.process_continuous_json(
                 ts,

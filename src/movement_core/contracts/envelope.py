@@ -195,11 +195,36 @@ def _dumps_checked(obj: Any, path: str) -> str:
         raise ContractValidationError(f"Invalid {path} payload: {exc}") from exc
 
 
+def _person_node_count(person: PersonObservation) -> int:
+    world_count = (
+        1 if person.world_landmarks is None else 1 + 7 * len(person.world_landmarks)
+    )
+    return 1 + 3 + 11 + (1 + 7 * len(person.landmarks)) + world_count
+
+
+def _envelope_base_node_count(env: ObservationEnvelope) -> int:
+    return (
+        18
+        + sum(_person_node_count(p) for p in env.persons)
+        + sum(_person_node_count(d) for d in env.unassigned_detections)
+    )
+
+
 def _dumps_envelope_fast(env: ObservationEnvelope) -> str:
-    """Serialize a typed ``ObservationEnvelope`` to JSON without redundant full-tree checks."""
+    """Serialize a typed ``ObservationEnvelope`` sharing the 200,000-node bridge budget."""
     raw = _envelope_to_raw(env)
+    base_nodes = _envelope_base_node_count(env)
     if env.metadata:
-        raw["metadata"] = _check_json_safe(env.metadata, "observation.metadata")
+        raw["metadata"] = _check_json_safe(
+            env.metadata,
+            "observation.metadata",
+            depth=1,
+            budget=[base_nodes],
+        )
+    elif base_nodes + 1 > _MAX_JSON_BRIDGE_NODES:
+        raise ContractValidationError(
+            f"observation exceeds maximum JSON node budget ({_MAX_JSON_BRIDGE_NODES})"
+        )
     try:
         return json.dumps(raw, allow_nan=False, separators=(",", ":"))
     except (TypeError, ValueError, RecursionError) as exc:
@@ -600,7 +625,7 @@ def frame_observation_to_envelope(
 
 def envelope_to_frame_observation(env: ObservationEnvelope) -> FrameObservation:
     """Convert a validated image-space ``ObservationEnvelope`` into ``FrameObservation`` via Rust."""
-    raw_json = _dumps_checked(_envelope_to_raw(env), "observation")
+    raw_json = _dumps_envelope_fast(env)
     try:
         frame_json = str(_NATIVE.envelope_json_to_frame_json(raw_json))
     except ValueError as exc:

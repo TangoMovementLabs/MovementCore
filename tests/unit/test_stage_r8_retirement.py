@@ -9,24 +9,37 @@ import sys
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 import movement_core
 from movement_core import (
     CONTRACT_VERSION,
     AnalysisSession,
+    ContractValidationError,
     CoordinateSystem,
     FrameObservation,
     Landmark,
+    MetricDefinition,
+    MetricEvaluationContext,
     MetricExecutionConfig,
+    MetricValue,
     ObservationEnvelope,
     ObservationSource,
     PersonObservation,
     PipelineConfig,
+    QualityResult,
     TemporalConfig,
     TemporalThreshold,
     TrackingConfig,
+    create_default_registry,
     engine_backend,
+    envelope_to_frame_observation,
     native_version,
+    observation_to_dict,
+    observation_to_json,
+    validate_observation_envelope,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -178,6 +191,7 @@ def test_sbom_and_license_check_script(tmp_path: Path) -> None:
     if not (script_path.is_file() and cargo_path.is_file()):
         return
     sbom_path = tmp_path / "sbom.cdx.json"
+    notices_path = tmp_path / "THIRD_PARTY_LICENSES.md"
     proc = subprocess.run(
         [
             sys.executable,
@@ -187,6 +201,8 @@ def test_sbom_and_license_check_script(tmp_path: Path) -> None:
             "--check-licenses",
             "--sbom-out",
             str(sbom_path),
+            "--notices-out",
+            str(notices_path),
         ],
         check=True,
         capture_output=True,
@@ -194,8 +210,115 @@ def test_sbom_and_license_check_script(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert "Verified permissive SPDX licenses" in proc.stdout
-    sbom = json.loads(sbom_path.read_text(encoding="utf-8"))
+    sbom_bytes = sbom_path.read_bytes()
+    notices_bytes = notices_path.read_bytes()
+    assert b"\r\n" not in sbom_bytes
+    assert b"\r\n" not in notices_bytes
+    sbom = json.loads(sbom_bytes.decode("utf-8"))
     assert sbom["bomFormat"] == "CycloneDX"
     assert sbom["specVersion"] == "1.5"
     assert sbom["metadata"]["component"]["version"] == "0.3.0"
     assert len(sbom["components"]) >= 10
+
+
+def test_invalid_source_dimensions_raise_contract_error_with_and_without_callbacks() -> None:
+    def _dummy_host(ctx: MetricEvaluationContext, _deps: Any) -> MetricValue:
+        return MetricValue(
+            metric_id="dummy_host",
+            version="1.0",
+            unit="u",
+            value=1.0,
+            quality=QualityResult(True),
+            landmark_set_used=None,
+            pose_origin=ctx.pose_origin,
+        )
+
+    for register_host in (False, True):
+        reg = create_default_registry()
+        metrics: list[str] = ["head_forward"]
+        if register_host:
+            reg.register(
+                MetricDefinition(metric_id="dummy_host", version="1.0", unit="u"),
+                _dummy_host,
+            )
+            metrics.append("dummy_host")
+
+        for coord in ("image_pixels", "image_normalized"):
+            cs: CoordinateSystem = coord
+            for bad_w, bad_h in ((0, 480), (-1, 480), (640, 0), (640, -4)):
+                sess = AnalysisSession(
+                    config=PipelineConfig(
+                        session_id="bad-dim",
+                        metric_config=MetricExecutionConfig(requested_metrics=tuple(metrics)),
+                    ),
+                    registry=reg,
+                )
+                try:
+                    env = ObservationEnvelope(
+                        session_id="bad-dim",
+                        timestamp_ms=0,
+                        source=ObservationSource("cam", "1.0", "compat_19", bad_w, bad_h),
+                        coordinate_system=cs,
+                        persons=(PersonObservation(landmarks=_make_pose(0.5)),),
+                    )
+                    with pytest.raises(ContractValidationError):
+                        sess.process_observation(env)
+                finally:
+                    sess.close()
+
+
+def test_shared_envelope_json_node_budget_boundary() -> None:
+    from movement_core.contracts.envelope import _MAX_JSON_BRIDGE_NODES, _envelope_base_node_count
+
+    person = PersonObservation(landmarks={"nose": Landmark(0.5, 0.2, 0.9, 0.9)})
+    probe = ObservationEnvelope(
+        session_id="budget-check",
+        timestamp_ms=0,
+        source=ObservationSource("cam", "1.0", "compat_19", 640, 480),
+        persons=(person,),
+    )
+    base_nodes = _envelope_base_node_count(probe)
+    # metadata adds root dict (1) + list value under key "x" (1) + N list items
+    max_list_items = _MAX_JSON_BRIDGE_NODES - base_nodes - 2
+
+    at_limit = ObservationEnvelope(
+        session_id="budget-check",
+        timestamp_ms=0,
+        source=probe.source,
+        persons=probe.persons,
+        metadata={"x": [0] * max_list_items},
+    )
+    over_limit = ObservationEnvelope(
+        session_id="budget-check",
+        timestamp_ms=0,
+        source=probe.source,
+        persons=probe.persons,
+        metadata={"x": [0] * (max_list_items + 1)},
+    )
+
+    assert validate_observation_envelope(at_limit).session_id == "budget-check"
+    assert json.loads(observation_to_json(at_limit))["session_id"] == "budget-check"
+    assert observation_to_dict(at_limit)["session_id"] == "budget-check"
+    assert envelope_to_frame_observation(at_limit).width == 640
+
+    sess_ok = AnalysisSession(config=PipelineConfig(session_id="budget-check"))
+    try:
+        assert sess_ok.process_observation(at_limit).frame_index == 0
+    finally:
+        sess_ok.close()
+
+    for api_fn in (
+        validate_observation_envelope,
+        observation_to_json,
+        observation_to_dict,
+        envelope_to_frame_observation,
+    ):
+        with pytest.raises(ContractValidationError, match="maximum JSON node budget"):
+            api_fn(over_limit)
+
+    sess_bad = AnalysisSession(config=PipelineConfig(session_id="budget-check"))
+    try:
+        with pytest.raises(ContractValidationError, match="maximum JSON node budget"):
+            sess_bad.process_observation(over_limit)
+    finally:
+        sess_bad.close()

@@ -245,7 +245,8 @@ def _run_workload(
     two_persons: bool,
     with_cuts: bool,
     with_plugin: bool = False,
-    trials: int = 3,
+    warmup_passes: int = 2,
+    trials: int = 5,
 ) -> dict[str, Any]:
     from movement_core import AnalysisSession, create_default_registry
 
@@ -256,12 +257,13 @@ def _run_workload(
         reg = _build_plugin_registry() if with_plugin else create_default_registry()
         return AnalysisSession(config=_make_config(name, extra_metric=extra_metric), registry=reg)
 
-    warm = _new_session()
-    try:
-        for env in frames:
-            warm.process_observation(env)
-    finally:
-        warm.close()
+    for _ in range(warmup_passes):
+        warm = _new_session()
+        try:
+            for env in frames:
+                warm.process_observation(env)
+        finally:
+            warm.close()
 
     trial_results: list[dict[str, Any]] = []
     for _ in range(trials):
@@ -420,25 +422,25 @@ def run_benchmark(
 
     workloads = {
         "solo_15fps_300": _run_workload(
-            "solo_15fps_300", 15.0, 300, 3, two_persons=False, with_cuts=False
+            "solo_15fps_300", 15.0, 300, 6, two_persons=False, with_cuts=False
         ),
         "solo_30fps_300": _run_workload(
-            "solo_30fps_300", 30.0, 300, 3, two_persons=False, with_cuts=False
+            "solo_30fps_300", 30.0, 300, 6, two_persons=False, with_cuts=False
         ),
         "solo_60fps_300": _run_workload(
-            "solo_60fps_300", 60.0, 300, 3, two_persons=False, with_cuts=False
+            "solo_60fps_300", 60.0, 300, 6, two_persons=False, with_cuts=False
         ),
         "couple_30fps_cuts_300": _run_workload(
-            "couple_30fps_cuts_300", 30.0, 300, 3, two_persons=True, with_cuts=True
+            "couple_30fps_cuts_300", 30.0, 300, 6, two_persons=True, with_cuts=True
         ),
         "long_30fps_1500": _run_workload(
-            "long_30fps_1500", 30.0, 1500, 1, two_persons=False, with_cuts=False
+            "long_30fps_1500", 30.0, 1500, 2, two_persons=False, with_cuts=False
         ),
         "plugin_overhead_30fps_300": _run_workload(
             "plugin_overhead_30fps_300",
             30.0,
             300,
-            3,
+            6,
             two_persons=False,
             with_cuts=False,
             with_plugin=True,

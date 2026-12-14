@@ -163,6 +163,11 @@ jobs:
       - name: Sync development dependencies
         run: uv sync --group dev
 
+      - name: Run workspace Clippy and Rust tests (including PyO3 bindings)
+        run: |
+          uv run cargo clippy --workspace --all-targets --locked -- -D warnings
+          uv run cargo test --workspace --locked
+
       - name: Run ruff lint
         run: uv run ruff check src tests scripts benchmarks
 

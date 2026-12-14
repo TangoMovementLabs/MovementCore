@@ -293,7 +293,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.notices_out is not None:
         notices_text = render_third_party_notices(packages, workspace_ids)
         args.notices_out.parent.mkdir(parents=True, exist_ok=True)
-        args.notices_out.write_text(notices_text, encoding="utf-8")
+        with args.notices_out.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write(notices_text)
         print(f"Wrote third-party notices to {args.notices_out}")
 
     if args.sbom_out is not None:
@@ -306,7 +307,8 @@ def main(argv: list[str] | None = None) -> int:
             dist_dir=args.dist_dir.resolve() if args.dist_dir is not None else None,
         )
         args.sbom_out.parent.mkdir(parents=True, exist_ok=True)
-        args.sbom_out.write_text(json.dumps(sbom, indent=2) + "\n", encoding="utf-8")
+        with args.sbom_out.open("w", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(sbom, indent=2) + "\n")
         print(f"Wrote CycloneDX 1.5 SBOM ({len(sbom['components'])} components) to {args.sbom_out}")
 
     return 0
