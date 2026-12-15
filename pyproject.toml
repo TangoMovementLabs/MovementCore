@@ -4,12 +4,12 @@ build-backend = "maturin"
 
 [project]
 name = "movement-core"
-version = "0.2.0"
+version = "0.3.0"
 description = "Open-source, UI-independent movement analysis SDK: data contracts, quality gates, and geometry primitives."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
-license-files = ["LICENSE", "NOTICE"]
+license-files = ["LICENSE", "NOTICE", "THIRD_PARTY_LICENSES.md"]
 authors = [{ name = "Tango Movement Labs" }]
 keywords = ["movement-analysis", "pose-estimation", "kinematics", "geometry", "biomechanics"]
 classifiers = [
@@ -55,9 +55,12 @@ bindings = "pyo3"
 include = [
     { path = "LICENSE", format = ["sdist", "wheel"] },
     { path = "NOTICE", format = ["sdist", "wheel"] },
+    { path = "THIRD_PARTY_LICENSES.md", format = ["sdist", "wheel"] },
     { path = "tests/**/*", format = "sdist" },
     { path = "docs/**/*", format = "sdist" },
     { path = "schemas/**/*", format = "sdist" },
+    { path = "scripts/**/*", format = "sdist" },
+    { path = "benchmarks/**/*", format = "sdist" },
     { path = "Cargo.toml", format = "sdist" },
     { path = "Cargo.lock", format = "sdist" },
     { path = "rust-toolchain.toml", format = "sdist" },

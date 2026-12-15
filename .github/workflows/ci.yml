@@ -218,6 +218,17 @@ jobs:
             exit 1
           fi
 
+      - name: Verify Cargo license allowlist and CycloneDX SBOM generation
+        run: python3 scripts/generate_sbom.py --check-licenses --sbom-out /tmp/movement-core-sbom.cdx.json
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: cargo-audit
+
+      - name: Run RustSec security advisory audit
+        run: cargo audit
+
   python-checks:
     name: python-checks (${{ matrix.os }}, py${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
@@ -247,11 +258,16 @@ jobs:
       - name: Sync development dependencies
         run: uv sync --group dev
 
+      - name: Run workspace Clippy and Rust tests (including PyO3 bindings)
+        run: |
+          uv run cargo clippy --workspace --all-targets --locked -- -D warnings
+          uv run cargo test --workspace --locked
+
       - name: Run ruff lint
-        run: uv run ruff check src tests
+        run: uv run ruff check src tests scripts benchmarks
 
       - name: Run mypy type checks
-        run: uv run mypy src
+        run: uv run mypy src scripts
 
       - name: Run pytest unit suite
         run: uv run pytest -q
@@ -286,6 +302,9 @@ jobs:
           ), "Missing compiled _native extension in wheel"
           assert any(n.endswith("/licenses/LICENSE") for n in names), "Missing LICENSE in wheel"
           assert any(n.endswith("/licenses/NOTICE") for n in names), "Missing NOTICE in wheel"
+          assert any(
+              n.endswith("/licenses/THIRD_PARTY_LICENSES.md") for n in names
+          ), "Missing THIRD_PARTY_LICENSES.md in wheel"
           assert not any(n.endswith(".gitkeep") for n in names), "Unexpected .gitkeep in wheel"
 
           venv_dir = temp_dir / "mc-isolated-venv"
@@ -301,6 +320,7 @@ jobs:
                       "pkg = pathlib.Path(movement_core.__file__).resolve(); "
                       "assert pathlib.Path(sys.argv[1]).resolve() in pkg.parents, pkg; "
                       "assert movement_core.engine_backend == 'rust'; "
+                      "assert movement_core.native_version == movement_core.__version__; "
                       "assert movement_core.CONTRACT_VERSION == '1.0'; "
                       "assert movement_core.NativeLandmark(0.25, 0.75).pixel_xy(640, 480) == (160.0, -360.0); "
                       "assert movement_core.wrapped(359.0) == -1.0; "

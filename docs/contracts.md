@@ -1,10 +1,10 @@
-# MovementCore Data Contracts & Semantics (`v0.1.0`)
+# MovementCore Data Contracts & Semantics (`0.3.0`)
 
-`CONTRACT_VERSION = "1.0"`
+`CONTRACT_VERSION = "1.0"` | `engine_backend = "rust"`
 
 ## 1. Versioning & Compatibility Policy
 
-- Package version follows Semantic Versioning (`0.1.0`).
+- Package version follows Semantic Versioning (`0.3.0` across `Cargo.toml`, `pyproject.toml`, and `movement_core.__version__` / `native_version`).
 - `CONTRACT_VERSION` identifies the structural contract revision (`"1.0"`). Additive optional fields preserve minor compatibility; breaking field or coordinate-semantic changes require a major contract bump.
 
 ## 2. Coordinate Systems & Units
@@ -98,7 +98,7 @@ Stage 9A adds `movement_core.temporal`, `movement_core.calibration`, and `moveme
 
 - **Causal vs batch semantics (`movement_core.temporal`):** `TemporalEvaluator` and `smooth_series_causal()` strictly consume only current and past samples with finite strictly increasing timestamps, gap resets beyond `max_gap_seconds`, angle wrapping via `wrapped()`, and mandatory bounded `TemporalEvent` storage (`max_events >= 1`). `smooth_series_batch()` applies bidirectional (forward-then-backward) exponential smoothing per contiguous valid segment (acausal within segments, subject to finite-segment endpoint and irregular-timestamp asymmetry rather than exact time-reversible zero-phase).
 - **Generic calibration & repeatability (`movement_core.calibration`):** `estimate_baseline()`, `summarize_intervals()`, and `check_repeatability()` compute distribution quantiles, continuous coverage, circular anchor-unwrapped angular medians/MAD, and four-hold repeatability checks while keeping domain profiles and persistence outside Core.
-- **Session isolation & parity (`AnalysisSession`):** Each session owns independent history (`max_history`), LRU-bounded per-track evaluators (`max_track_evaluators`), `MetricRegistry`, pre-resolved `MetricExecutionPlan`, and optional `SessionTracker`. Raw-frame (`process_frame`) and external landmark (`process_observation`) entry points share the identical execution core, separate `display_interpolated` poses from measured temporal state (`"UNKNOWN"`), surface explicit `lost_track_ids`, and guarantee deterministic `reset()`, cooperative `cancel()`, and idempotent `close()`.
+- **Session isolation & parity (`AnalysisSession`):** Each session owns independent Rust-backed history (`max_history`), LRU-bounded per-track evaluators (`max_track_evaluators`), `MetricRegistry`, pre-resolved `MetricExecutionPlan`, and optional `SessionTracker` with atomic frame rollback on error. Strict `envelope.session_id == session.config.session_id` isolation is enforced before tracking or host callbacks. Raw-frame (`process_frame`), continuous-`f64` (`process_continuous_observation`), and external landmark (`process_observation`) entry points share the identical execution core, separate `display_interpolated` poses from measured temporal state (`"UNKNOWN"`), support segment-aware `pause(reason)`, surface explicit `lost_track_ids`, and guarantee deterministic `reset()`, cooperative boundary `cancel()`, and idempotent `close()`.
 
 ## 9. Non-Claims
 

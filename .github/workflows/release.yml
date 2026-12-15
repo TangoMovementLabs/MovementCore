@@ -23,8 +23,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-and-verify:
-    name: build-and-verify
+  verify-release-metadata:
+    name: verify-release-metadata
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -33,35 +33,52 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
-        with:
-          python-version: "3.12"
+      - name: Activate pinned Rust toolchain
+        run: rustup show active-toolchain
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@c7f87aa956e4c323abf06d5dec078e358f6b4d04 # v6.0.0
-
-      - name: Sync development dependencies
-        run: uv sync --group dev
-
-      - name: Verify package version consistency and release tag
+      - name: Verify Cargo, pyproject, __version__, and release tag consistency
         env:
           GITHUB_REF_TYPE: ${{ github.ref_type }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
-          uv run python - <<'PY'
+          python3 - <<'PY'
+          import ast
+          import json
           import os
           import pathlib
+          import subprocess
           import tomllib
-          import movement_core
 
           pyproject = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
-          project_version = pyproject["project"]["version"]
-          package_version = movement_core.__version__
+          project_version = str(pyproject["project"]["version"])
 
-          assert project_version == package_version, (
-              f"Version mismatch: pyproject.toml={project_version!r} vs "
-              f"movement_core.__version__={package_version!r}"
+          cargo_toml = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          workspace_version = str(cargo_toml["workspace"]["package"]["version"])
+          assert workspace_version == project_version, (
+              f"Cargo workspace version {workspace_version!r} != pyproject.toml {project_version!r}"
+          )
+
+          meta = json.loads(
+              subprocess.check_output(
+                  ["cargo", "metadata", "--no-deps", "--format-version", "1", "--locked"],
+                  text=True,
+                  encoding="utf-8",
+              )
+          )
+          for pkg in meta["packages"]:
+              assert pkg["version"] == project_version, (
+                  f"Crate {pkg['name']} version {pkg['version']!r} != {project_version!r}"
+              )
+
+          init_ast = ast.parse(pathlib.Path("src/movement_core/__init__.py").read_text(encoding="utf-8"))
+          init_version = None
+          for node in init_ast.body:
+              if isinstance(node, ast.Assign):
+                  for target in node.targets:
+                      if isinstance(target, ast.Name) and target.id == "__version__":
+                          init_version = ast.literal_eval(node.value)
+          assert init_version == project_version, (
+              f"movement_core.__version__={init_version!r} != pyproject.toml={project_version!r}"
           )
 
           ref_type = os.environ.get("GITHUB_REF_TYPE", "")
@@ -72,27 +89,118 @@ jobs:
                   f"Tag mismatch: tag={ref_name!r}, expected={expected_tag!r}"
               )
 
-          print(f"Verified version {project_version} (ref_type={ref_type!r}, ref_name={ref_name!r}).")
+          print(
+              f"Verified consistent release version {project_version} across Cargo, pyproject, __init__.py "
+              f"(ref_type={ref_type!r}, ref_name={ref_name!r})."
+          )
           PY
 
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy on pure movement-core crate
+        run: cargo clippy -p movement-core --all-targets --locked -- -D warnings
+
+      - name: Run pure movement-core Rust unit tests
+        run: cargo test -p movement-core --locked
+
+      - name: Verify wasm32-unknown-unknown compilation of pure crate
+        run: cargo check -p movement-core --target wasm32-unknown-unknown --locked
+
+      - name: Verify pure crate dependency tree excludes PyO3
+        run: |
+          set -euo pipefail
+          tree="$(cargo tree -p movement-core --locked)"
+          echo "$tree"
+          if echo "$tree" | grep -qi "pyo3"; then
+            echo "Pure movement-core crate must not depend on pyo3" >&2
+            exit 1
+          fi
+
+      - name: Verify Cargo license allowlist
+        run: python3 scripts/generate_sbom.py --check-licenses
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
+        with:
+          tool: cargo-audit
+
+      - name: Run RustSec security advisory audit
+        run: cargo audit
+
+  build-wheels:
+    name: build-wheels (${{ matrix.target-id }})
+    needs: verify-release-metadata
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target-id: linux-x86_64
+            os: ubuntu-latest
+          - target-id: windows-x86_64
+            os: windows-latest
+          - target-id: macos-arm64
+            os: macos-15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.11"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c7f87aa956e4c323abf06d5dec078e358f6b4d04 # v6.0.0
+
+      - name: Activate pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      - name: Sync development dependencies
+        run: uv sync --group dev
+
+      - name: Run workspace Clippy and Rust tests (including PyO3 bindings)
+        run: |
+          uv run cargo clippy --workspace --all-targets --locked -- -D warnings
+          uv run cargo test --workspace --locked
+
       - name: Run ruff lint
-        run: uv run ruff check src tests
+        run: uv run ruff check src tests scripts benchmarks
 
       - name: Run mypy type checks
-        run: uv run mypy src
+        run: uv run mypy src scripts
 
       - name: Run pytest unit suite
         run: uv run pytest -q
 
-      - name: Build wheel and sdist
-        run: uv build
+      - name: Build release manylinux wheel
+        if: matrix.os == 'ubuntu-latest'
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
+        with:
+          command: build
+          args: --release --locked --out dist -i python3.11
+          manylinux: auto
 
-      - name: Verify wheel metadata, contents, and isolated wheel + sdist installs
+      - name: Build release native wheel
+        if: matrix.os != 'ubuntu-latest'
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
+        with:
+          command: build
+          args: --release --locked --out dist
+
+      - name: Verify wheel metadata, contents, and isolated wheel install
+        shell: bash
         env:
           RUNNER_TEMP_DIR: ${{ runner.temp }}
+          TARGET_OS: ${{ matrix.os }}
         run: |
           set -euo pipefail
           python - dist "$RUNNER_TEMP_DIR" <<'PY'
+          import os
           import pathlib
           import subprocess
           import sys
@@ -100,12 +208,12 @@ jobs:
 
           dist_dir = pathlib.Path(sys.argv[1]).resolve()
           wheels = sorted(dist_dir.glob("movement_core-*.whl"))
-          sdists = sorted(dist_dir.glob("movement_core-*.tar.gz"))
           assert len(wheels) == 1, f"Expected 1 wheel in {dist_dir}, found {wheels}"
-          assert len(sdists) == 1, f"Expected 1 sdist in {dist_dir}, found {sdists}"
           wheel = wheels[0].resolve()
-          sdist = sdists[0].resolve()
           temp_dir = pathlib.Path(sys.argv[2]).resolve()
+
+          if os.environ.get("TARGET_OS") == "ubuntu-latest":
+              assert "manylinux" in wheel.name, f"Expected audited manylinux wheel, got {wheel.name}"
 
           with zipfile.ZipFile(wheel) as zf:
               names = zf.namelist()
@@ -114,48 +222,149 @@ jobs:
               metadata = zf.read(metadata_candidates[0]).decode("utf-8")
 
           assert "movement_core/py.typed" in names, "Missing py.typed in wheel"
+          assert any(
+              n.startswith("movement_core/_native") and n.endswith((".pyd", ".so", ".dylib"))
+              for n in names
+          ), "Missing compiled _native extension in wheel"
           assert any(n.endswith("/licenses/LICENSE") for n in names), "Missing LICENSE in wheel"
           assert any(n.endswith("/licenses/NOTICE") for n in names), "Missing NOTICE in wheel"
+          assert any(
+              n.endswith("/licenses/THIRD_PARTY_LICENSES.md") for n in names
+          ), "Missing THIRD_PARTY_LICENSES.md in wheel"
           assert not any(n.endswith(".gitkeep") for n in names), "Unexpected .gitkeep in wheel"
           assert "License-Expression: Apache-2.0" in metadata, "Missing PEP 639 License-Expression"
           assert "Classifier: License ::" not in metadata, "Unexpected License :: classifier"
 
-          smoke_code = (
-              "import pathlib, sys, movement_core, numpy as np; "
-              "pkg = pathlib.Path(movement_core.__file__).resolve(); "
-              "assert pathlib.Path(sys.argv[1]).resolve() in pkg.parents, pkg; "
-              "assert movement_core.CONTRACT_VERSION == '1.0'; "
-              "res = movement_core.calculate(np.array([0.0, 60.0]), np.array([0.0, 0.0]), np.array([0.0, -200.0]), 'right'); "
-              "assert res['head_forward'] == 0.0; "
-              "assert {'PySide6', 'cv2', 'mediapipe', 'tango_posture'}.isdisjoint(sys.modules); "
-              "print('ISOLATED_INSTALL_OK', movement_core.__version__, pkg)"
+          venv_dir = temp_dir / "mc-release-wheel-venv"
+          subprocess.run(["uv", "venv", "--clear", str(venv_dir)], check=True)
+          py_bin = venv_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+          subprocess.run(["uv", "pip", "install", "--python", str(py_bin), str(wheel)], check=True)
+          subprocess.run(
+              [
+                  str(py_bin),
+                  "-c",
+                  (
+                      "import pathlib, sys, movement_core, numpy as np; "
+                      "pkg = pathlib.Path(movement_core.__file__).resolve(); "
+                      "assert pathlib.Path(sys.argv[1]).resolve() in pkg.parents, pkg; "
+                      "assert movement_core.engine_backend == 'rust'; "
+                      "assert movement_core.native_version == movement_core.__version__; "
+                      "assert movement_core.CONTRACT_VERSION == '1.0'; "
+                      "res = movement_core.calculate(np.array([0.0, 60.0]), np.array([0.0, 0.0]), np.array([0.0, -200.0]), 'right'); "
+                      "assert res['head_forward'] == 0.0; "
+                      "assert {'PySide6', 'cv2', 'mediapipe', 'tango_posture'}.isdisjoint(sys.modules); "
+                      "print('ISOLATED_WHEEL_OK', movement_core.__version__, pkg)"
+                  ),
+                  str(venv_dir),
+              ],
+              cwd=str(temp_dir),
+              check=True,
           )
-
-          for label, dist_file in (("wheel", wheel), ("sdist", sdist)):
-              venv_dir = temp_dir / f"mc-release-{label}-venv"
-              subprocess.run(["uv", "venv", "--clear", str(venv_dir)], check=True)
-              py_bin = venv_dir / "bin/python"
-              subprocess.run(["uv", "pip", "install", "--python", str(py_bin), str(dist_file)], check=True)
-              subprocess.run(
-                  [str(py_bin), "-c", smoke_code, str(venv_dir)],
-                  cwd=str(temp_dir),
-                  check=True,
-              )
           PY
 
-      - name: Upload distribution artifacts
+      - name: Upload wheel artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-dists
-          path: |
-            dist/*.whl
-            dist/*.tar.gz
+          name: release-dist-wheel-${{ matrix.target-id }}
+          path: dist/*.whl
+          if-no-files-found: error
+          retention-days: 7
+
+  build-sdist:
+    name: build-sdist
+    needs: verify-release-metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.11"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@c7f87aa956e4c323abf06d5dec078e358f6b4d04 # v6.0.0
+
+      - name: Activate pinned Rust toolchain
+        run: rustup show active-toolchain
+
+      - name: Sync development dependencies
+        run: uv sync --group dev
+
+      - name: Build source distribution
+        run: uv run --no-sync maturin sdist --manifest-path crates/movement-core-python/Cargo.toml --out dist
+
+      - name: Verify isolated sdist install outside checkout
+        env:
+          RUNNER_TEMP_DIR: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          python - dist "$RUNNER_TEMP_DIR" <<'PY'
+          import pathlib
+          import subprocess
+          import sys
+
+          dist_dir = pathlib.Path(sys.argv[1]).resolve()
+          sdists = sorted(dist_dir.glob("movement_core-*.tar.gz"))
+          assert len(sdists) == 1, f"Expected 1 sdist in {dist_dir}, found {sdists}"
+          sdist = sdists[0].resolve()
+          temp_dir = pathlib.Path(sys.argv[2]).resolve()
+
+          venv_dir = temp_dir / "mc-release-sdist-venv"
+          subprocess.run(["uv", "venv", "--clear", str(venv_dir)], check=True)
+          py_bin = venv_dir / "bin/python"
+          subprocess.run(["uv", "pip", "install", "--python", str(py_bin), str(sdist)], check=True)
+          subprocess.run(
+              [
+                  str(py_bin),
+                  "-c",
+                  (
+                      "import pathlib, sys, movement_core, numpy as np; "
+                      "pkg = pathlib.Path(movement_core.__file__).resolve(); "
+                      "assert pathlib.Path(sys.argv[1]).resolve() in pkg.parents, pkg; "
+                      "assert movement_core.engine_backend == 'rust'; "
+                      "assert movement_core.native_version == movement_core.__version__; "
+                      "assert movement_core.CONTRACT_VERSION == '1.0'; "
+                      "res = movement_core.calculate(np.array([0.0, 60.0]), np.array([0.0, 0.0]), np.array([0.0, -200.0]), 'right'); "
+                      "assert res['head_forward'] == 0.0; "
+                      "assert {'PySide6', 'cv2', 'mediapipe', 'tango_posture'}.isdisjoint(sys.modules); "
+                      "print('ISOLATED_SDIST_OK', movement_core.__version__, pkg)"
+                  ),
+                  str(venv_dir),
+              ],
+              cwd=str(temp_dir),
+              check=True,
+          )
+          PY
+
+      - name: Generate CycloneDX 1.5 SBOM for sdist
+        run: python3 scripts/generate_sbom.py --check-licenses --dist-dir dist --sbom-out sbom.cdx.json
+
+      - name: Upload sdist artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dist-sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-sbom
+          path: sbom.cdx.json
           if-no-files-found: error
           retention-days: 7
 
   publish-testpypi:
     name: publish-testpypi
-    needs: build-and-verify
+    needs:
+      - build-wheels
+      - build-sdist
     if: github.event_name == 'workflow_dispatch' && inputs.publish_target == 'testpypi'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -168,7 +377,8 @@ jobs:
       - name: Download distribution artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-dists
+          pattern: release-dist-*
+          merge-multiple: true
           path: dist
 
       - name: Publish package distributions to TestPyPI via Trusted Publishing
@@ -179,7 +389,9 @@ jobs:
 
   publish-pypi:
     name: publish-pypi
-    needs: build-and-verify
+    needs:
+      - build-wheels
+      - build-sdist
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -192,7 +404,8 @@ jobs:
       - name: Download distribution artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-dists
+          pattern: release-dist-*
+          merge-multiple: true
           path: dist
 
       - name: Publish package distributions to PyPI via Trusted Publishing
@@ -203,7 +416,8 @@ jobs:
   github-release:
     name: github-release
     needs:
-      - build-and-verify
+      - build-wheels
+      - build-sdist
       - publish-pypi
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
@@ -219,20 +433,25 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
-          python-version: "3.12"
+          python-version: "3.11"
+
+      - name: Activate pinned Rust toolchain
+        run: rustup show active-toolchain
 
       - name: Download distribution artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-dists
+          pattern: release-dist-*
+          merge-multiple: true
           path: dist
 
-      - name: Generate SHA-256 checksums and extract release notes
+      - name: Generate final CycloneDX SBOM, SHA-256 checksums, and release notes
         env:
           TAG_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          (cd dist && sha256sum ./*.whl ./*.tar.gz) > SHA256SUMS.txt
+          python3 scripts/generate_sbom.py --check-licenses --dist-dir dist --sbom-out dist/sbom.cdx.json
+          (cd dist && sha256sum ./*.whl ./*.tar.gz ./sbom.cdx.json) > SHA256SUMS.txt
 
           python - <<'PY'
           import os
@@ -263,7 +482,7 @@ jobs:
               f"pip install movement-core=={version}\n"
               "```\n\n"
               "### Verification\n\n"
-              "Download the wheel/sdist and `SHA256SUMS.txt` from this release and run:\n\n"
+              "Download the wheel/sdist, `sbom.cdx.json`, and `SHA256SUMS.txt` from this release and run:\n\n"
               "```sh\n"
               "sha256sum -c SHA256SUMS.txt\n"
               "```\n"
@@ -277,7 +496,7 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          gh release create "$TAG_NAME" dist/*.whl dist/*.tar.gz SHA256SUMS.txt \
+          gh release create "$TAG_NAME" dist/*.whl dist/*.tar.gz dist/sbom.cdx.json SHA256SUMS.txt \
             --verify-tag \
             --title "MovementCore ${TAG_NAME}" \
             --notes-file release_notes.md

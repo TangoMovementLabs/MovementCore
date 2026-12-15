@@ -5,11 +5,11 @@ use std::sync::Mutex;
 
 use movement_core::{
     AnalysisRegion, BaselineConfig, CONTRACT_VERSION, CoordinateSystem, CoreError, ENGINE_BACKEND,
-    EvalKey, FrameObservation, FrameToEnvelopeOptions, KeyedTemporalEvent, Landmark,
+    EvalKey, FrameObservation, FrameToEnvelopeOptions, IdentityState, KeyedTemporalEvent, Landmark,
     NativePipelineSession, PipelineConfig, PipelineError, PipelineFrameResult, PipelineHostCompute,
-    PoseOrigin, SessionTracker, TemporalConfig, TemporalEvaluator, TemporalEvent,
-    TemporalThreshold, TimeInterval, TrackAnchor, TrackCandidate, TrackingConfig, VERSION,
-    are_near_duplicate_candidates, calculate, canonical_xy, check_repeatability,
+    PoseOrigin, QualityResult, SagittalAngles, SessionTracker, TemporalConfig, TemporalEvaluator,
+    TemporalEvent, TemporalThreshold, TimeInterval, TrackAnchor, TrackCandidate, TrackingConfig,
+    VERSION, are_near_duplicate_candidates, calculate, canonical_xy, check_repeatability,
     envelope_to_frame_observation, estimate_baseline, exponential_smooth_step,
     extract_pose_candidate, filter_and_deduplicate_candidates, filter_and_deduplicate_poses,
     frame_observation_to_envelope, infer_pose_origin, normalize_pose_origin,
@@ -25,7 +25,7 @@ use pyo3::prelude::*;
 
 use movement_core::metrics::{
     ComputeError, EvalContext, ExecOptions, HostCompute, MetricDefinition, MetricError,
-    MetricExecutionPlan, MetricRegistry, MetricValue, parse_host_metric_value_json,
+    MetricExecutionPlan, MetricPayload, MetricRegistry, MetricValue, parse_host_metric_value_json,
     parse_metric_pose_json,
 };
 
@@ -1172,6 +1172,118 @@ fn pipeline_err_to_py(err: &PipelineError) -> PyErr {
     }
 }
 
+type NativeBundleTuple = (f64, f64, f64);
+type NativeDepTuple = (
+    String,
+    String,
+    String,
+    String,
+    Option<f64>,
+    Option<NativeBundleTuple>,
+    bool,
+    String,
+    Option<f64>,
+    Option<Vec<String>>,
+    String,
+    Option<u64>,
+);
+type NativeHostMetricReturn = (
+    Option<NativeBundleTuple>,
+    Option<f64>,
+    String,
+    String,
+    String,
+    bool,
+    String,
+    Option<f64>,
+    Option<Vec<String>>,
+    String,
+    u64,
+);
+type NativeIdentityTuple = (
+    String,
+    Option<String>,
+    Option<f64>,
+    Option<f64>,
+    String,
+    bool,
+    Option<f64>,
+    Option<String>,
+    Option<String>,
+    bool,
+);
+type NativeMetricValTuple = (
+    String,
+    String,
+    String,
+    Option<f64>,
+    Option<NativeBundleTuple>,
+    bool,
+    String,
+    Option<f64>,
+    Option<Vec<String>>,
+    String,
+    Option<u64>,
+);
+type NativeTemporalSampleTuple = (
+    String,
+    f64,
+    String,
+    Option<f64>,
+    Option<f64>,
+    Option<f64>,
+    String,
+    String,
+    bool,
+);
+type NativeTrackResultTuple = (
+    Option<usize>,
+    Option<String>,
+    Option<String>,
+    NativeIdentityTuple,
+    String,
+    Vec<String>,
+    Vec<NativeMetricValTuple>,
+    Vec<(String, usize)>,
+    Vec<NativeTemporalSampleTuple>,
+    bool,
+);
+type NativeFrameResultTuple = (
+    String,
+    i64,
+    f64,
+    i64,
+    i64,
+    Vec<NativeTrackResultTuple>,
+    Vec<String>,
+    bool,
+    Option<String>,
+);
+
+fn identity_state_str(state: IdentityState) -> &'static str {
+    match state {
+        IdentityState::LegacyUnknown => "legacy_unknown",
+        IdentityState::Tentative => "tentative",
+        IdentityState::Confirmed => "confirmed",
+        IdentityState::Occluded => "occluded",
+        IdentityState::Ambiguous => "ambiguous",
+        IdentityState::Lost => "lost",
+        IdentityState::Reacquired => "reacquired",
+        IdentityState::Terminated => "terminated",
+    }
+}
+
+fn metric_payload_parts(val: &MetricValue) -> (Option<f64>, Option<NativeBundleTuple>) {
+    match &val.value {
+        None => (None, None),
+        Some(MetricPayload::Float(f)) => (Some(*f), None),
+        Some(MetricPayload::Bundle(b)) => (
+            None,
+            Some((b.head_forward, b.head_inclination, b.trunk_inclination)),
+        ),
+    }
+}
+
 /// Trusted Python dispatch callback for [`NativeAnalysisSession`] parameterized by `pose_index`.
 struct PyPipelineHost<'a> {
     dispatch: &'a Py<PyAny>,
@@ -1186,51 +1298,56 @@ impl PipelineHostCompute for PyPipelineHost<'_> {
         ctx: &EvalContext,
         deps: &[MetricValue],
     ) -> Result<MetricValue, ComputeError> {
-        let ctx_json = serde_json::json!({
-            "width": ctx.width,
-            "height": ctx.height,
-            "facing": ctx.facing,
-            "confidence": ctx.confidence,
-            "pose_origin": ctx.pose_origin.as_str(),
-            "coordinate_system": ctx.coordinate_system,
-            "selected_landmark_set": ctx.selected_landmark_set,
-        })
-        .to_string();
-        let deps_json = serde_json::Value::Array(
-            deps.iter()
-                .zip(defn.dependencies.iter())
-                .map(|(dep, dep_id)| {
-                    let mut wire = dep.to_wire();
-                    if let Some(obj) = wire.as_object_mut() {
-                        obj.insert(
-                            "dep_id".to_owned(),
-                            serde_json::Value::String(dep_id.clone()),
-                        );
-                    }
-                    wire
-                })
-                .collect(),
-        )
-        .to_string();
+        let ctx_tuple = (
+            ctx.width,
+            ctx.height,
+            ctx.facing.as_str(),
+            ctx.confidence,
+            ctx.pose_origin.as_str(),
+            ctx.coordinate_system.as_str(),
+            ctx.selected_landmark_set.clone(),
+        );
+        let deps_vec: Vec<NativeDepTuple> = deps
+            .iter()
+            .zip(defn.dependencies.iter())
+            .map(|(dep, dep_id)| {
+                let (opt_float, opt_bundle) = metric_payload_parts(dep);
+                (
+                    dep_id.clone(),
+                    dep.metric_id.clone(),
+                    dep.version.clone(),
+                    dep.unit.clone(),
+                    opt_float,
+                    opt_bundle,
+                    dep.quality.valid,
+                    dep.quality.reason.clone(),
+                    dep.quality.view_width,
+                    dep.landmark_set_used.clone(),
+                    dep.pose_origin.as_str().to_owned(),
+                    dep.host_handle,
+                )
+            })
+            .collect();
         let metric_id = defn.metric_id.as_str();
-        let callback_res: Result<String, Result<String, PyErr>> = Python::with_gil(|py| {
-            let raw = match self
-                .dispatch
-                .bind(py)
-                .call1((pose_index, metric_id, ctx_json, deps_json))
-            {
-                Ok(obj) => obj,
-                Err(err) => {
-                    if err.is_instance_of::<PyValueError>(py) {
-                        return Err(Ok(err.value(py).to_string()));
+        let callback_res: Result<NativeHostMetricReturn, Result<String, PyErr>> =
+            Python::with_gil(|py| {
+                let raw = match self
+                    .dispatch
+                    .bind(py)
+                    .call1((pose_index, metric_id, ctx_tuple, deps_vec))
+                {
+                    Ok(obj) => obj,
+                    Err(err) => {
+                        if err.is_instance_of::<PyValueError>(py) {
+                            return Err(Ok(err.value(py).to_string()));
+                        }
+                        return Err(Err(err));
                     }
-                    return Err(Err(err));
-                }
-            };
-            raw.extract::<String>().map_err(Err)
-        });
-        let text = match callback_res {
-            Ok(t) => t,
+                };
+                raw.extract::<NativeHostMetricReturn>().map_err(Err)
+            });
+        let ret = match callback_res {
+            Ok(parsed) => parsed,
             Err(Ok(val_msg)) => return Err(ComputeError::Value(val_msg)),
             Err(Err(err)) => {
                 self.error = Some(err);
@@ -1239,7 +1356,48 @@ impl PipelineHostCompute for PyPipelineHost<'_> {
                 ));
             }
         };
-        parse_host_metric_value_json(&text).map_err(ComputeError::Fatal)
+        let (
+            opt_bundle,
+            opt_float,
+            ret_metric_id,
+            ret_version,
+            ret_unit,
+            quality_valid,
+            quality_reason,
+            quality_view_width,
+            landmark_set_used,
+            pose_origin_str,
+            handle,
+        ) = ret;
+        let payload = if let Some((hf, hi, ti)) = opt_bundle {
+            if hf.is_finite() && hi.is_finite() && ti.is_finite() {
+                Some(MetricPayload::Bundle(SagittalAngles {
+                    head_forward: hf,
+                    head_inclination: hi,
+                    trunk_inclination: ti,
+                }))
+            } else {
+                None
+            }
+        } else if let Some(f) = opt_float {
+            f.is_finite().then_some(MetricPayload::Float(f))
+        } else {
+            None
+        };
+        Ok(MetricValue {
+            metric_id: ret_metric_id,
+            version: ret_version,
+            unit: ret_unit,
+            value: payload,
+            quality: QualityResult {
+                valid: quality_valid,
+                reason: quality_reason,
+                view_width: quality_view_width.filter(|v| v.is_finite()),
+            },
+            landmark_set_used,
+            pose_origin: normalize_pose_origin(Some(&pose_origin_str), PoseOrigin::Detected),
+            host_handle: Some(handle),
+        })
     }
 }
 
@@ -1303,63 +1461,90 @@ impl Drop for SessionGuard<'_> {
     }
 }
 
-fn frame_result_to_json(res: &PipelineFrameResult) -> Result<String, DetachedStepErr> {
-    let mut tracks_wire: Vec<serde_json::Value> = Vec::with_capacity(res.tracks.len());
+fn frame_result_to_tuple(res: &PipelineFrameResult) -> NativeFrameResultTuple {
+    let mut tracks_out: Vec<NativeTrackResultTuple> = Vec::with_capacity(res.tracks.len());
     for tr in &res.tracks {
-        let mut temporal_obj = serde_json::Map::new();
-        for (mid, sample) in &tr.temporal {
-            temporal_obj.insert(
-                mid.clone(),
-                serde_json::json!({
-                    "timestamp": sample.timestamp,
-                    "metric_id": sample.metric_id,
-                    "raw": sample.raw,
-                    "smoothed": sample.smoothed,
-                    "delta": sample.delta,
-                    "state": sample.state.as_str(),
-                    "semantics": sample.semantics.as_str(),
-                    "gap_reset": sample.gap_reset,
-                }),
-            );
-        }
-        let counts_obj: serde_json::Map<String, serde_json::Value> = tr
+        let ident = &tr.identity;
+        let ident_tuple: NativeIdentityTuple = (
+            identity_state_str(ident.status).to_owned(),
+            ident.track_namespace.clone(),
+            ident.association_score,
+            ident.association_margin,
+            ident.method.clone(),
+            ident.occluded,
+            ident.gap_seconds,
+            ident.reset_reason.clone(),
+            ident.algorithm_version.clone(),
+            ident.visually_verified,
+        );
+        let metric_vals: Vec<NativeMetricValTuple> = tr
+            .metrics
+            .results
+            .iter()
+            .map(|mv| {
+                let (opt_float, opt_bundle) = metric_payload_parts(mv);
+                (
+                    mv.metric_id.clone(),
+                    mv.version.clone(),
+                    mv.unit.clone(),
+                    opt_float,
+                    opt_bundle,
+                    mv.quality.valid,
+                    mv.quality.reason.clone(),
+                    mv.quality.view_width,
+                    mv.landmark_set_used.clone(),
+                    mv.pose_origin.as_str().to_owned(),
+                    mv.host_handle,
+                )
+            })
+            .collect();
+        let exec_counts: Vec<(String, usize)> = tr
             .metrics
             .execution_counts
             .iter()
-            .map(|(k, v)| (k.clone(), serde_json::Value::from(*v)))
+            .map(|(k, v)| (k.clone(), *v as usize))
             .collect();
-        let metrics_obj = serde_json::json!({
-            "plan": tr.metrics.plan,
-            "result_ids": tr.metrics.result_ids,
-            "results": tr.metrics.results.iter().map(MetricValue::to_wire).collect::<Vec<_>>(),
-            "execution_counts": counts_obj,
-        });
-        let identity_val = serde_json::to_value(&tr.identity).map_err(|e| {
-            DetachedStepErr::Value(format!("Failed to serialize IdentityRecord: {e}"))
-        })?;
-        tracks_wire.push(serde_json::json!({
-            "orig_index": tr.orig_index,
-            "track_id": tr.track_id,
-            "slot": tr.slot,
-            "identity": identity_val,
-            "pose_origin": tr.pose_origin.as_str(),
-            "metrics": metrics_obj,
-            "temporal": serde_json::Value::Object(temporal_obj),
-            "display_only": tr.display_only,
-        }));
+        let temporal_samples: Vec<NativeTemporalSampleTuple> = tr
+            .temporal
+            .iter()
+            .map(|(mid, s)| {
+                (
+                    mid.clone(),
+                    s.timestamp,
+                    s.metric_id.clone(),
+                    s.raw,
+                    s.smoothed,
+                    s.delta,
+                    s.state.as_str().to_owned(),
+                    s.semantics.as_str().to_owned(),
+                    s.gap_reset,
+                )
+            })
+            .collect();
+        tracks_out.push((
+            tr.orig_index,
+            tr.track_id.clone(),
+            tr.slot.clone(),
+            ident_tuple,
+            tr.pose_origin.as_str().to_owned(),
+            tr.metrics.result_ids.clone(),
+            metric_vals,
+            exec_counts,
+            temporal_samples,
+            tr.display_only,
+        ));
     }
-    let body = serde_json::json!({
-        "session_id": res.session_id,
-        "frame_index": res.frame_index,
-        "timestamp": res.timestamp,
-        "width": res.width,
-        "height": res.height,
-        "tracks": tracks_wire,
-        "lost_track_ids": res.lost_track_ids,
-        "cancelled": res.cancelled,
-        "error": res.error,
-    });
-    Ok(body.to_string())
+    (
+        res.session_id.clone(),
+        res.frame_index,
+        res.timestamp,
+        res.width,
+        res.height,
+        tracks_out,
+        res.lost_track_ids.clone(),
+        res.cancelled,
+        res.error.clone(),
+    )
 }
 
 fn eval_key_to_wire(key: &EvalKey) -> serde_json::Value {
@@ -1549,7 +1734,7 @@ impl NativeAnalysisSession {
         anchors_json: &str,
         preferred_side: Option<&str>,
         dispatch: Bound<'_, PyAny>,
-    ) -> PyResult<String> {
+    ) -> PyResult<NativeFrameResultTuple> {
         check_json_size(envelope_json, "ObservationEnvelope")?;
         check_json_size(anchors_json, "TrackAnchor list")?;
         let env_owned = envelope_json.to_owned();
@@ -1557,7 +1742,7 @@ impl NativeAnalysisSession {
         let side_owned = preferred_side.map(str::to_owned);
         let dispatch_py: Py<PyAny> = dispatch.unbind();
         let mut guard = SessionGuard::take(&self.inner)?;
-        let result: Result<String, DetachedStepErr> = py.allow_threads(|| {
+        let result: Result<NativeFrameResultTuple, DetachedStepErr> = py.allow_threads(|| {
             let env = parse_observation_json(&env_owned, true)
                 .map_err(|e| DetachedStepErr::Contract(e.to_string()))?;
             let anchors: Vec<TrackAnchor> = serde_json::from_str(&anchors_owned)
@@ -1576,13 +1761,14 @@ impl NativeAnalysisSession {
                 return Err(DetachedStepErr::HostPy(err));
             }
             let res = outcome.map_err(DetachedStepErr::Pipeline)?;
-            frame_result_to_json(&res)
+            Ok(frame_result_to_tuple(&res))
         });
         drop(dispatch_py);
         result.map_err(detached_err_to_py)
     }
 
     #[pyo3(signature = (timestamp, width, height, poses_json, preferred_side, dispatch))]
+    #[allow(clippy::too_many_arguments)]
     fn process_continuous_json(
         &self,
         py: Python<'_>,
@@ -1592,13 +1778,13 @@ impl NativeAnalysisSession {
         poses_json: &str,
         preferred_side: Option<&str>,
         dispatch: Bound<'_, PyAny>,
-    ) -> PyResult<String> {
+    ) -> PyResult<NativeFrameResultTuple> {
         check_json_size(poses_json, "poses")?;
         let poses_owned = poses_json.to_owned();
         let side_owned = preferred_side.map(str::to_owned);
         let dispatch_py: Py<PyAny> = dispatch.unbind();
         let mut guard = SessionGuard::take(&self.inner)?;
-        let result: Result<String, DetachedStepErr> = py.allow_threads(|| {
+        let result: Result<NativeFrameResultTuple, DetachedStepErr> = py.allow_threads(|| {
             let raw_poses: Vec<String> = {
                 let arr: Vec<serde_json::Value> = serde_json::from_str(&poses_owned)
                     .map_err(|e| DetachedStepErr::Value(format!("Invalid poses JSON: {e}")))?;
@@ -1627,7 +1813,7 @@ impl NativeAnalysisSession {
                 return Err(DetachedStepErr::HostPy(err));
             }
             let res = outcome.map_err(DetachedStepErr::Pipeline)?;
-            frame_result_to_json(&res)
+            Ok(frame_result_to_tuple(&res))
         });
         drop(dispatch_py);
         result.map_err(detached_err_to_py)
