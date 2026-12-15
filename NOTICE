@@ -6,3 +6,6 @@ This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 Initial pose contracts, landmark quality gates, and 2D geometry primitives were
 extracted from TangoPostureOpenCommunity (Apache License, Version 2.0,
 Copyright 2026 Tango Posture Coach contributors).
+
+Compiled binary distributions (`movement_core._native`) statically link pure-Rust
+crates listed with their SPDX licenses and upstream sources in THIRD_PARTY_LICENSES.md.

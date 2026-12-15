@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Any, Literal
 
 from movement_core.contracts import (
@@ -142,8 +143,16 @@ class MetricEvaluationContext:
     pose_origin: PoseOrigin = "detected"
     world_pose: Mapping[str, Landmark] | None = None
     coordinate_system: CoordinateSystem = "image_normalized"
-    params: Mapping[str, Any] = field(default_factory=dict)
+    params: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
     selected_landmark_set: tuple[str, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.pose, MappingProxyType):
+            object.__setattr__(self, "pose", MappingProxyType(dict(self.pose)))
+        if self.world_pose is not None and not isinstance(self.world_pose, MappingProxyType):
+            object.__setattr__(self, "world_pose", MappingProxyType(dict(self.world_pose)))
+        if not isinstance(self.params, MappingProxyType):
+            object.__setattr__(self, "params", MappingProxyType(dict(self.params)))
 
 
 @dataclass(frozen=True)

@@ -28,5 +28,10 @@ venv/
 node_modules/
 dist/
 build/
+target/
 *.egg-info/
+src/movement_core/_native*.pyd
+src/movement_core/_native*.pdb
+src/movement_core/_native*.so
+src/movement_core/_native*.dylib
 uv.lock

@@ -6,8 +6,12 @@ Extracted under Apache-2.0 from TangoPostureOpenCommunity (`domain.py`).
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
-from typing import Any, Literal
+from dataclasses import dataclass, field
+from typing import Any, Literal, cast
+
+from movement_core._backend import load_native
+
+_NATIVE = load_native()
 
 CONTRACT_VERSION: Literal["1.0"] = "1.0"
 
@@ -19,9 +23,8 @@ VALID_POSE_ORIGINS: frozenset[str] = frozenset(
 
 def normalize_pose_origin(value: Any, default: PoseOrigin = "detected") -> PoseOrigin:
     """Return a valid ``PoseOrigin`` string, falling back cleanly for legacy values."""
-    if isinstance(value, str) and value in VALID_POSE_ORIGINS:
-        return value  # type: ignore[return-value]
-    return default
+    raw = value if isinstance(value, str) else None
+    return cast(PoseOrigin, _NATIVE.normalize_pose_origin_str(raw, default))
 
 
 @dataclass(frozen=True)
@@ -43,24 +46,31 @@ def infer_pose_origin(
     """Infer pose-level origin from constituent landmarks without mutating geometry."""
     if not pose:
         return default
-    origins = {
-        lm.origin
+    origins = [
+        origin if isinstance(origin := getattr(lm, "origin", None), str) else None
         for lm in pose.values()
-        if getattr(lm, "origin", None) in VALID_POSE_ORIGINS
-    }
-    if not origins:
-        return default
-    if origins == {"display_interpolated"}:
-        return "display_interpolated"
-    for cand in ("propagated", "crop_detected", "detected", "display_interpolated"):
-        if cand in origins:
-            return cand
-    return default
+    ]
+    return cast(PoseOrigin, _NATIVE.infer_pose_origin_list(origins, default))
 
 
 def tag_pose_origin(pose: Mapping[str, Landmark], origin: PoseOrigin) -> dict[str, Landmark]:
-    """Return a shallow copy of ``pose`` with every landmark stamped with ``origin``."""
-    return {name: replace(lm, origin=origin) for name, lm in pose.items()}
+    """Return a shallow copy of ``pose`` with every landmark stamped with ``origin`` via Rust."""
+    entries = [
+        (name, float(lm.x), float(lm.y), lm.visibility, lm.presence, lm.z, str(lm.origin))
+        for name, lm in pose.items()
+    ]
+    tagged = _NATIVE.tag_pose_origin_entries(entries, str(origin))
+    return {
+        name: Landmark(
+            x=x,
+            y=y,
+            visibility=vis,
+            presence=pres,
+            z=z,
+            origin=cast(PoseOrigin, orig),
+        )
+        for name, x, y, vis, pres, z, orig in tagged
+    }
 
 
 @dataclass(frozen=True)
