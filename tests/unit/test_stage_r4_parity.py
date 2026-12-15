@@ -128,7 +128,8 @@ def test_stage_r4_builtin_numerics_match_public_geometry_primitives() -> None:
     knee = max(0.0, min(180.0, 180.0 - math.degrees(math.acos(cos))))
     assert vals["knee_flexion"] == pytest.approx(knee, abs=1e-12, rel=1e-12)
 
-    # Nearly collinear knee pose (offset by 1e-5) maintains 1e-12 parity without NaN.
+    # Nearly collinear knee pose (offset by 1e-5) maintains cross-CPU parity without NaN.
+    # Near acos(-0.999999989), a 1-ULP OpenBLAS/AVX vs IEEE sqrt rounding delta amplifies by ~4e5 into ~8.6e-11 deg.
     near_collinear = dict(pose)
     near_collinear["left_knee"] = Landmark(0.46 + 1e-5, 0.78, 0.98, 0.98)
     near_res = reg.execute(
@@ -146,7 +147,7 @@ def test_stage_r4_builtin_numerics_match_public_geometry_primitives() -> None:
     knee_nc = max(0.0, min(180.0, 180.0 - math.degrees(math.acos(cos_nc))))
     assert near_res.results["knee_flexion"].quality.valid is True
     assert near_res.results["knee_flexion"].value == pytest.approx(
-        knee_nc, abs=1e-12, rel=1e-12
+        knee_nc, abs=1e-9, rel=1e-9
     )
 
 

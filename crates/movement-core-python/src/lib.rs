@@ -59,7 +59,7 @@ fn tuple_to_landmark(t: LandmarkTuple) -> Landmark {
 }
 
 /// Immutable native landmark DTO exposed from Rust.
-#[pyclass(frozen, get_all)]
+#[pyclass(frozen, get_all, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct NativeLandmark {
     pub x: f64,
@@ -369,8 +369,10 @@ enum AnchorCapArg {
     Unbounded,
 }
 
-impl<'py> FromPyObject<'py> for AnchorCapArg {
-    fn extract_bound(ob: &Bound<'py, PyAny>) -> PyResult<Self> {
+impl<'a, 'py> FromPyObject<'a, 'py> for AnchorCapArg {
+    type Error = PyErr;
+
+    fn extract(ob: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
         if ob.is_none() {
             return Ok(Self::Unbounded);
         }
@@ -1330,7 +1332,7 @@ impl PipelineHostCompute for PyPipelineHost<'_> {
             .collect();
         let metric_id = defn.metric_id.as_str();
         let callback_res: Result<NativeHostMetricReturn, Result<String, PyErr>> =
-            Python::with_gil(|py| {
+            Python::attach(|py| {
                 let raw = match self
                     .dispatch
                     .bind(py)
@@ -1671,20 +1673,20 @@ impl NativeAnalysisSession {
 
     fn reset(&self, py: Python<'_>) -> PyResult<()> {
         let mut guard = SessionGuard::take(&self.inner)?;
-        py.allow_threads(|| guard.as_mut().reset())
+        py.detach(|| guard.as_mut().reset())
             .map_err(|e| pipeline_err_to_py(&e))
     }
 
     fn pause(&self, py: Python<'_>, reason: &str) -> PyResult<()> {
         let reason_owned = reason.to_owned();
         let mut guard = SessionGuard::take(&self.inner)?;
-        py.allow_threads(move || guard.as_mut().pause(&reason_owned))
+        py.detach(move || guard.as_mut().pause(&reason_owned))
             .map_err(|e| pipeline_err_to_py(&e))
     }
 
     fn close(&self, py: Python<'_>) -> PyResult<()> {
         let mut guard = SessionGuard::take(&self.inner)?;
-        py.allow_threads(|| {
+        py.detach(|| {
             guard.as_mut().close();
         });
         Ok(())
@@ -1715,7 +1717,7 @@ impl NativeAnalysisSession {
         let tid_owned = track_id.map(str::to_owned);
         let ns_owned = track_namespace.map(str::to_owned);
         let guard = SessionGuard::take(&self.inner)?;
-        Ok(py.allow_threads(move || {
+        Ok(py.detach(move || {
             let entries: Vec<serde_json::Value> = guard
                 .as_ref()
                 .events_with_metadata(tid_owned.as_deref(), ns_owned.as_deref())
@@ -1742,7 +1744,7 @@ impl NativeAnalysisSession {
         let side_owned = preferred_side.map(str::to_owned);
         let dispatch_py: Py<PyAny> = dispatch.unbind();
         let mut guard = SessionGuard::take(&self.inner)?;
-        let result: Result<NativeFrameResultTuple, DetachedStepErr> = py.allow_threads(|| {
+        let result: Result<NativeFrameResultTuple, DetachedStepErr> = py.detach(|| {
             let env = parse_observation_json(&env_owned, true)
                 .map_err(|e| DetachedStepErr::Contract(e.to_string()))?;
             let anchors: Vec<TrackAnchor> = serde_json::from_str(&anchors_owned)
@@ -1784,7 +1786,7 @@ impl NativeAnalysisSession {
         let side_owned = preferred_side.map(str::to_owned);
         let dispatch_py: Py<PyAny> = dispatch.unbind();
         let mut guard = SessionGuard::take(&self.inner)?;
-        let result: Result<NativeFrameResultTuple, DetachedStepErr> = py.allow_threads(|| {
+        let result: Result<NativeFrameResultTuple, DetachedStepErr> = py.detach(|| {
             let raw_poses: Vec<String> = {
                 let arr: Vec<serde_json::Value> = serde_json::from_str(&poses_owned)
                     .map_err(|e| DetachedStepErr::Value(format!("Invalid poses JSON: {e}")))?;
