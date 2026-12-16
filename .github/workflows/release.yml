@@ -7,13 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       publish_target:
-        description: "Pre-release validation target (production PyPI + GitHub Release are tag-only)"
+        description: "Manual dispatch target (tags always run verify + builds + GitHub Release; PyPI adds publish when PYPI_TRUSTED_PUBLISHING_ENABLED=true)"
         required: true
         type: choice
         default: "verify-only"
         options:
           - verify-only
           - testpypi
+          - github-release
+          - pypi
 
 permissions:
   contents: read
@@ -386,13 +388,17 @@ jobs:
         with:
           repository-url: https://test.pypi.org/legacy/
           packages-dir: dist
+          skip-existing: true
 
   publish-pypi:
     name: publish-pypi
     needs:
       - build-wheels
       - build-sdist
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      vars.PYPI_TRUSTED_PUBLISHING_ENABLED == 'true'
+      && ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+          || (github.event_name == 'workflow_dispatch' && inputs.publish_target == 'pypi'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
@@ -412,14 +418,16 @@ jobs:
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
           packages-dir: dist
+          skip-existing: true
 
   github-release:
     name: github-release
     needs:
       - build-wheels
       - build-sdist
-      - publish-pypi
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v'))
+      || (github.event_name == 'workflow_dispatch' && inputs.publish_target == 'github-release')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -446,20 +454,29 @@ jobs:
           path: dist
 
       - name: Generate final CycloneDX SBOM, SHA-256 checksums, and release notes
+        id: release_meta
         env:
-          TAG_NAME: ${{ github.ref_name }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          python3 scripts/generate_sbom.py --check-licenses --dist-dir dist --sbom-out dist/sbom.cdx.json
-          (cd dist && sha256sum ./*.whl ./*.tar.gz ./sbom.cdx.json) > SHA256SUMS.txt
-
-          python - <<'PY'
+          python3 - <<'PY'
           import os
           import pathlib
           import re
+          import tomllib
 
-          tag = os.environ["TAG_NAME"]
-          version = tag.removeprefix("v")
+          pyproject = tomllib.loads(pathlib.Path("pyproject.toml").read_text(encoding="utf-8"))
+          version = str(pyproject["project"]["version"])
+          ref_type = os.environ.get("GITHUB_REF_TYPE", "")
+          ref_name = os.environ.get("GITHUB_REF_NAME", "")
+          tag = ref_name if ref_type == "tag" and ref_name.startswith("v") else f"v{version}"
+          assert tag == f"v{version}", f"Tag mismatch: tag={tag!r}, expected=v{version!r}"
+
+          output_file = pathlib.Path(os.environ["GITHUB_OUTPUT"])
+          with output_file.open("a", encoding="utf-8") as fh:
+              fh.write(f"tag={tag}\n")
+
           changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
           pattern = re.compile(
               rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
@@ -490,13 +507,23 @@ jobs:
           pathlib.Path("release_notes.md").write_text(notes, encoding="utf-8")
           PY
 
-      - name: Create GitHub Release
+          python3 scripts/generate_sbom.py --check-licenses --dist-dir dist --sbom-out dist/sbom.cdx.json
+          (cd dist && sha256sum ./*.whl ./*.tar.gz ./sbom.cdx.json) > SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ github.ref_name }}
+          TAG_NAME: ${{ steps.release_meta.outputs.tag }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          gh release create "$TAG_NAME" dist/*.whl dist/*.tar.gz dist/sbom.cdx.json SHA256SUMS.txt \
-            --verify-tag \
-            --title "MovementCore ${TAG_NAME}" \
-            --notes-file release_notes.md
+          gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG_NAME}" >/dev/null
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" dist/*.whl dist/*.tar.gz dist/sbom.cdx.json SHA256SUMS.txt --clobber
+            gh release edit "$TAG_NAME" --title "MovementCore ${TAG_NAME}" --notes-file release_notes.md
+          else
+            gh release create "$TAG_NAME" dist/*.whl dist/*.tar.gz dist/sbom.cdx.json SHA256SUMS.txt \
+              --verify-tag \
+              --title "MovementCore ${TAG_NAME}" \
+              --notes-file release_notes.md
+          fi
